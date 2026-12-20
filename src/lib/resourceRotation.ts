@@ -2,8 +2,11 @@ import type {
   FailureClassification,
   ProviderCategoryId,
   ProviderEntry,
+  QuotaVisibility,
   RotationEvent,
 } from './types';
+
+export const CONSERVATIVE_UNVERIFIED_RPM = 15;
 
 export const MAX_PROVIDERS_PER_CATEGORY = 400;
 
@@ -168,6 +171,18 @@ export function classifyProviderFailure(input: {
     return 'timeout';
   }
   if (
+    msg.includes('malformed') ||
+    msg.includes('invalid json') ||
+    msg.includes('unexpected token') ||
+    msg.includes('unexpected end of json') ||
+    msg.includes('schema mismatch') ||
+    msg.includes('empty response') ||
+    msg.includes('parse error') ||
+    msg.includes('expected json')
+  ) {
+    return 'malformed_response';
+  }
+  if (
     msg.includes('quota') ||
     msg.includes('exceeded your current quota') ||
     msg.includes('insufficient_quota') ||
@@ -224,6 +239,7 @@ export function computeDynamicCooldownMs(
   let baseMs = 120_000;
   if (failureClass === 'rate_limited') baseMs = 60_000;
   else if (failureClass === 'capacity_error') baseMs = 90_000;
+  else if (failureClass === 'malformed_response') baseMs = 120_000;
   else if (failureClass === 'timeout' || failureClass === 'upstream_5xx') baseMs = 120_000;
   else if (failureClass === 'connectivity_error') baseMs = 180_000;
   else if (failureClass === 'auth_failed') baseMs = 600_000;
@@ -236,6 +252,33 @@ export function computeDynamicCooldownMs(
     return Math.max(scaled, Math.min(3_600_000, retryAfterMs));
   }
   return scaled;
+}
+
+export function classifyQuotaVisibility(provider: ProviderEntry): QuotaVisibility {
+  if (
+    provider.usageSource === 'provider_reported' ||
+    typeof provider.rateLimitRemaining === 'number' ||
+    typeof provider.quotaRemainingReported === 'number' ||
+    Boolean(provider.rateLimitResetAt)
+  ) {
+    return 'verified_headers';
+  }
+  const label = (provider.quotaLabel || '').toLowerCase();
+  const hasExplicitDocumentedCap =
+    provider.quotaLimit > 0 &&
+    !label.includes('unverified') &&
+    !label.includes('check docs') &&
+    !label.includes('varies') &&
+    !label.includes('unspecified') &&
+    (Boolean(provider.monthlyQuotaLabel) ||
+      Boolean(provider.dailyQuotaLabel) ||
+      Boolean(provider.rollingQuotaLabel) ||
+      /\d/.test(label));
+
+  if (hasExplicitDocumentedCap) {
+    return 'documented_limit';
+  }
+  return 'quota_unverified';
 }
 
 const DOMAIN_TO_POOL_MAP: Record<string, string> = {
@@ -416,36 +459,50 @@ export function scoreCompatibleCandidate(
 ): number {
   let score = 0;
 
-  // Prefer already-active primary if healthy, else standby
+  // 1. Health check & verification posture
   if (candidate.status === 'connected_active') score += 40;
   else if (candidate.status === 'connected_standby') score += 30;
+  if (candidate.verifiedByLiveTest === true && candidate.responseValidated !== false) score += 15;
 
-  // Monthly reset schedule prioritized ahead of daily and weekly
+  // 2. Cost & reset schedule priority (monthly > daily > weekly, commercial OK)
   score += (3 - getResetSchedulePriority(candidate.resetSchedule)) * 25;
+  if (candidate.commercialUseEligible !== false && candidate.socialNetworkPermitted === 'yes') score += 6;
 
-  // Actual remaining capacity
+  // 3. Actual quota availability & quota visibility (prefer verified header/documented quota)
+  const qVis = candidate.quotaVisibility ?? classifyQuotaVisibility(candidate);
+  if (qVis === 'verified_headers') score += 18;
+  else if (qVis === 'documented_limit') score += 10;
+  else score -= 4; // conservative preference for verified limits over unverified public endpoints
+
   if (candidate.quotaLimit > 0) {
     const remRatio = Math.max(0, Math.min(1, getRemainingAllowance(candidate) / candidate.quotaLimit));
     score += remRatio * 30;
   }
 
-  // Geographic / Nigeria suitability
+  // 4. Geographic coverage (Nigeria-accessible first)
   if (candidate.nigeriaSupported === 'yes') score += 18;
   else if (candidate.nigeriaSupported === 'conditional') score += 6;
 
-  // Latency bonus (lower latency scores higher)
+  // 5. Response time (lower latency scores higher)
   if (typeof candidate.latencyMs === 'number' && candidate.latencyMs > 0) {
     score += Math.max(0, 15 - candidate.latencyMs / 250);
   }
 
-  // Controlled canary traffic ramp weight (de-prioritizes recovering 10%/25% canary vs 100% healthy peer)
+  // 6. Reliability (canary weight + flap & recent error penalty)
   const weight = candidate.trafficWeightPct ?? 100;
   score += (weight / 100) * 20;
-
-  // Flap penalty
   score -= Math.min(30, (candidate.flapCount ?? 0) * 8);
+  score -= Math.min(15, (candidate.errorCount ?? 0) * 3);
 
-  // Format/language affinity when sourceProvider specifies compatibilityProfile
+  // 7. Authentication simplicity (keyless public & verified OSS preferred when equal)
+  if (candidate.zeroCredClass === 'A_public_service' || candidate.zeroCredClass === 'B_installable_oss') {
+    score += 5;
+  } else if (candidate.authVerified === true) {
+    score += 4;
+  }
+
+  // 8. Data quality, freshness & format affinity
+  if (candidate.compatibilityProfile?.freshnessTier === 'realtime') score += 4;
   if (sourceProvider?.compatibilityProfile && candidate.compatibilityProfile) {
     const srcOut = new Set(sourceProvider.compatibilityProfile.outputFormats ?? []);
     const candOut = candidate.compatibilityProfile.outputFormats ?? [];

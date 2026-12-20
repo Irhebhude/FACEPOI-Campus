@@ -187,6 +187,14 @@ interface StatusPayload {
     totalRegistered: number;
     healthyTotal: number;
     operationalTotal: number;
+    failingHealthChecksTotal?: number;
+    undeployedSelfHostedTotal?: number;
+    withQuotaInfoTotal?: number;
+    verifiedHeadersQuotaTotal?: number;
+    documentedLimitQuotaTotal?: number;
+    withoutQuotaInfoTotal?: number;
+    providersWithAlternativesTotal?: number;
+    providersWithoutAlternativesTotal?: number;
     nearingLimitTotal: number;
     exhaustedTotal: number;
     temporarilyUnavailableTotal: number;
@@ -197,6 +205,7 @@ interface StatusPayload {
     poolsWithCompatibleAlternative: number;
     poolsWithoutAlternatives: number;
     deadLetterQueueSize: number;
+    lastSuccessfulVerificationAt?: string | null;
     metrics: {
       autoSwitchCount: number;
       successfulFallbacks: number;
@@ -204,8 +213,12 @@ interface StatusPayload {
       totalSwitchLatencyMs: number;
       switchLatencySamples: number;
       avgSwitchLatencyMs: number;
+      avgDecisionLatencyMs?: number;
+      decisionsUnder100MsCount?: number;
+      avgFallbackResponseLatencyMs?: number;
       lastSwitchAt: string | null;
       lastRecoveryCycleAt: string | null;
+      lastSuccessfulVerificationAt?: string | null;
     };
     capabilityPools: {
       poolId: string;
@@ -215,6 +228,7 @@ interface StatusPayload {
       primaryProviderName: string | null;
       preparedFallbackId: string | null;
       preparedFallbackName: string | null;
+      standbyProviderNames?: string[];
       verifiedLiveCount: number;
       healthyStandbyCount: number;
       exhaustedCount: number;
@@ -295,6 +309,32 @@ interface DbContinuityResult {
   checks: { name: string; passed: boolean; detail: string }[];
 }
 
+interface StressSuiteReport {
+  executedAt: string;
+  mode: 'simulated_fault_injection';
+  disclaimer: string;
+  totalScenarios: number;
+  passedScenarios: number;
+  allPassed: boolean;
+  avgDecisionLatencyMs: number;
+  maxDecisionLatencyMs: number;
+  allDecisionsUnder100Ms: boolean;
+  avgFallbackResponseLatencyMs: number;
+  concurrentRequestsTested: number;
+  concurrentSuccessRatePct: number;
+  dbConsistencyPassed: boolean;
+  restartRecoveryPassed: boolean;
+  scenarios: {
+    id: number;
+    name: string;
+    testKind: 'simulated_fault_injection';
+    passed: boolean;
+    decisionLatencyMs: number;
+    fallbackResponseLatencyMs: number;
+    detail: string;
+  }[];
+}
+
 const STATUS_STYLE: Record<ProviderStatus, string> = {
   connected_active: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300',
   connected_standby: 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300',
@@ -336,6 +376,8 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
   const [testingFailover, setTestingFailover] = useState(false);
   const [testingDb, setTestingDb] = useState(false);
   const [runningRecovery, setRunningRecovery] = useState(false);
+  const [runningStressSuite, setRunningStressSuite] = useState(false);
+  const [stressSuiteReport, setStressSuiteReport] = useState<StressSuiteReport | null>(null);
   const [showCapabilityPools, setShowCapabilityPools] = useState(true);
   const [eventOutcomeFilter, setEventOutcomeFilter] = useState<string>('all');
   const [selectedHistoryProviderId, setSelectedHistoryProviderId] = useState<string | null>(null);
@@ -622,6 +664,28 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
       setBanner({ kind: 'warn', text: err instanceof Error ? err.message : 'Recovery cycle failed.' });
     } finally {
       setRunningRecovery(false);
+    }
+  };
+
+  const handleRunStressSuite = async () => {
+    setRunningStressSuite(true);
+    setBanner(null);
+    try {
+      const res = await adminFetch('/api/providers/run-stress-suite', { method: 'POST' });
+      const json = (await res.json()) as StressSuiteReport & { error?: string };
+      if (!res.ok) {
+        setBanner({ kind: 'warn', text: json.error || 'Stress suite failed.' });
+        return;
+      }
+      setStressSuiteReport(json);
+      setBanner({
+        kind: json.allPassed ? 'ok' : 'warn',
+        text: `Simulated 12-scenario stress suite: ${json.passedScenarios}/${json.totalScenarios} passed (avg decision ${json.avgDecisionLatencyMs}ms, concurrency ${json.concurrentSuccessRatePct}%). Live state untouched.`,
+      });
+    } catch (err) {
+      setBanner({ kind: 'warn', text: err instanceof Error ? err.message : 'Stress suite failed.' });
+    } finally {
+      setRunningStressSuite(false);
     }
   };
 
@@ -1005,6 +1069,15 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
                 <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
+                    disabled={runningStressSuite}
+                    onClick={handleRunStressSuite}
+                    className="min-h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-[#2563EB] text-white text-[11px] font-semibold disabled:opacity-50"
+                  >
+                    {runningStressSuite ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FlaskConical className="w-3.5 h-3.5" />}
+                    Run 12-Scenario Stress Suite
+                  </button>
+                  <button
+                    type="button"
                     disabled={runningRecovery}
                     onClick={handleRunRecoveryCycle}
                     className="min-h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-violet-600 text-white text-[11px] font-semibold disabled:opacity-50"
@@ -1025,17 +1098,17 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 text-[11px]">
                 {[
                   { label: 'Total Registered', value: data.failoverDashboard.totalRegistered, tone: 'text-slate-900 dark:text-white' },
-                  { label: 'Healthy Providers', value: data.failoverDashboard.healthyTotal, tone: 'text-emerald-600 dark:text-emerald-400' },
-                  { label: 'Operational', value: data.failoverDashboard.operationalTotal, tone: 'text-teal-600 dark:text-teal-400' },
-                  { label: 'Nearing Limit (>=80%)', value: data.failoverDashboard.nearingLimitTotal, tone: 'text-amber-600 dark:text-amber-400' },
-                  { label: 'Exhausted', value: data.failoverDashboard.exhaustedTotal, tone: 'text-orange-600 dark:text-orange-400' },
-                  { label: 'Temp Unavailable', value: data.failoverDashboard.temporarilyUnavailableTotal, tone: 'text-rose-600 dark:text-rose-400' },
-                  { label: 'Auto Switches', value: data.failoverDashboard.metrics.autoSwitchCount, tone: 'text-violet-600 dark:text-violet-400' },
-                  { label: 'Successful Fallbacks', value: data.failoverDashboard.metrics.successfulFallbacks, tone: 'text-emerald-700 dark:text-emerald-300' },
-                  { label: 'Failed Fallbacks', value: data.failoverDashboard.metrics.failedFallbacks, tone: 'text-rose-700 dark:text-rose-300' },
-                  { label: 'Avg Switch Time', value: `${data.failoverDashboard.metrics.avgSwitchLatencyMs}ms`, tone: 'text-[#2563EB]' },
-                  { label: 'Canary Recovering', value: data.failoverDashboard.canaryRecoveringTotal, tone: 'text-indigo-600 dark:text-indigo-300' },
-                  { label: 'Dead-Letter Queue', value: data.failoverDashboard.deadLetterQueueSize, tone: 'text-slate-700 dark:text-slate-300' },
+                  { label: 'Genuinely Operational', value: data.failoverDashboard.operationalTotal, tone: 'text-emerald-600 dark:text-emerald-400' },
+                  { label: 'Failing Health Checks', value: data.failoverDashboard.failingHealthChecksTotal ?? data.failoverDashboard.temporarilyUnavailableTotal, tone: 'text-rose-600 dark:text-rose-400' },
+                  { label: 'With Quota Info', value: data.failoverDashboard.withQuotaInfoTotal ?? 0, tone: 'text-blue-600 dark:text-blue-400' },
+                  { label: 'Quota-Unverified', value: data.failoverDashboard.withoutQuotaInfoTotal ?? 0, tone: 'text-amber-600 dark:text-amber-400' },
+                  { label: 'With Tested Fallbacks', value: data.failoverDashboard.providersWithAlternativesTotal ?? data.failoverDashboard.failoverReadyProvidersTotal, tone: 'text-violet-600 dark:text-violet-400' },
+                  { label: 'Without Fallbacks', value: data.failoverDashboard.providersWithoutAlternativesTotal ?? 0, tone: 'text-slate-600 dark:text-slate-300' },
+                  { label: 'Successful Failovers', value: data.failoverDashboard.metrics.successfulFallbacks, tone: 'text-emerald-700 dark:text-emerald-300' },
+                  { label: 'Failed Failovers', value: data.failoverDashboard.metrics.failedFallbacks, tone: 'text-rose-700 dark:text-rose-300' },
+                  { label: 'Avg Decision Time', value: `${data.failoverDashboard.metrics.avgDecisionLatencyMs ?? data.failoverDashboard.metrics.avgSwitchLatencyMs}ms`, tone: 'text-[#2563EB]' },
+                  { label: 'Avg Fallback Resp', value: `${data.failoverDashboard.metrics.avgFallbackResponseLatencyMs ?? 0}ms`, tone: 'text-cyan-700 dark:text-cyan-300' },
+                  { label: 'Canary / DLQ', value: `${data.failoverDashboard.canaryRecoveringTotal} / ${data.failoverDashboard.deadLetterQueueSize}`, tone: 'text-indigo-600 dark:text-indigo-300' },
                 ].map((kpi) => (
                   <div key={kpi.label} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-2.5 py-2 flex items-center justify-between gap-2">
                     <span className="text-slate-500 truncate">{kpi.label}</span>
@@ -1057,6 +1130,23 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
                     {data.failoverDashboard.poolsWithoutAlternatives}
                   </strong>
                 </span>
+                <span>
+                  Quota Headers / Documented:{' '}
+                  <strong className="font-mono text-blue-700 dark:text-blue-400">
+                    {data.failoverDashboard.verifiedHeadersQuotaTotal ?? 0} / {data.failoverDashboard.documentedLimitQuotaTotal ?? 0}
+                  </strong>
+                </span>
+                {(data.failoverDashboard.lastSuccessfulVerificationAt || data.failoverDashboard.metrics.lastSuccessfulVerificationAt) && (
+                  <span>
+                    Last Successful Verification:{' '}
+                    <strong>
+                      {new Date(
+                        (data.failoverDashboard.lastSuccessfulVerificationAt ||
+                          data.failoverDashboard.metrics.lastSuccessfulVerificationAt)!
+                      ).toLocaleString()}
+                    </strong>
+                  </span>
+                )}
                 {data.failoverDashboard.metrics.lastRecoveryCycleAt && (
                   <span>
                     Last Recovery Sweep:{' '}
@@ -1065,14 +1155,43 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
                 )}
               </div>
 
+              {stressSuiteReport && (
+                <div className="rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-3 space-y-2 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <strong className="text-slate-900 dark:text-white">
+                      Simulated Stress Suite ({stressSuiteReport.passedScenarios}/{stressSuiteReport.totalScenarios} passed · Avg decision {stressSuiteReport.avgDecisionLatencyMs}ms · Max {stressSuiteReport.maxDecisionLatencyMs}ms · Concurrency {stressSuiteReport.concurrentSuccessRatePct}%)
+                    </strong>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                      Simulated Fault-Injection (Isolated)
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-slate-500">{stressSuiteReport.disclaimer}</p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-52 overflow-y-auto pr-1">
+                    {stressSuiteReport.scenarios.map((sc) => (
+                      <div key={sc.id} className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1D33] px-2.5 py-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-800 dark:text-slate-100">
+                            {sc.id}. {sc.name}
+                          </span>
+                          <span className={`font-mono text-[10px] font-bold ${sc.passed ? 'text-emerald-600' : 'text-rose-600'}`}>
+                            {sc.passed ? 'PASS' : 'FAIL'}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-500 truncate">{sc.detail}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {showCapabilityPools && data.failoverDashboard.capabilityPools.length > 0 && (
                 <div className="overflow-x-auto max-h-64 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-xl">
                   <table className="w-full text-left text-[11px]">
                     <thead className="bg-slate-50 dark:bg-slate-900 sticky top-0 text-slate-500">
                       <tr>
                         <th className="p-2">Capability Pool</th>
-                        <th className="p-2">Current Primary</th>
-                        <th className="p-2">Prepared Fallback</th>
+                        <th className="p-2">Live Primary</th>
+                        <th className="p-2">Fallback Levels (1st / 2nd+)</th>
                         <th className="p-2 text-right">Live / Standby</th>
                         <th className="p-2">Failover Status</th>
                         <th className="p-2">Last Switch / Reset</th>
@@ -1083,7 +1202,11 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
                         <tr key={pool.poolId} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="p-2 font-semibold text-slate-900 dark:text-white">{pool.label}</td>
                           <td className="p-2 text-slate-700 dark:text-slate-200">{pool.primaryProviderName || 'None active'}</td>
-                          <td className="p-2 text-[#2563EB] dark:text-[#00C2FF]">{pool.preparedFallbackName || 'None staged'}</td>
+                          <td className="p-2 text-[#2563EB] dark:text-[#00C2FF]">
+                            {pool.standbyProviderNames && pool.standbyProviderNames.length > 0
+                              ? pool.standbyProviderNames.slice(0, 3).join(' → ')
+                              : pool.preparedFallbackName || 'None staged'}
+                          </td>
                           <td className="p-2 text-right font-mono">{pool.verifiedLiveCount} / {pool.healthyStandbyCount}</td>
                           <td className="p-2">
                             <span

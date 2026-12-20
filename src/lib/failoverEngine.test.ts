@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   classifyProviderFailure,
+  classifyQuotaVisibility,
   computeBackoffWithJitterMs,
   computeDynamicCooldownMs,
   deriveCapabilityPoolId,
@@ -18,6 +19,7 @@ import {
   executeWithFailover,
   runBackgroundRecoveryCycle,
 } from '../../server/failoverOrchestrator';
+import { runProductionStressSuite } from '../../server/stressTestRunner';
 
 function seedVerifiedAiTrio(engine: ServerProviderEngine) {
   const gem = engine.providers.find((p) => p.id === 'gemini-llm')!;
@@ -447,3 +449,65 @@ test('Scenario 10: Application restart preserves failover state, circuit breaker
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 4: All 12 production stress scenarios pass with <100ms decision latency, malformed response handling, concurrency, DB consistency & restart recovery', async () => {
+  const report = await runProductionStressSuite();
+  assert.equal(report.mode, 'simulated_fault_injection');
+  assert.equal(report.totalScenarios, 12);
+  assert.equal(report.passedScenarios, 12, `Failed scenarios: ${JSON.stringify(report.scenarios.filter((s) => !s.passed))}`);
+  assert.equal(report.allPassed, true);
+  assert.equal(report.allDecisionsUnder100Ms, true);
+  assert.ok(report.avgDecisionLatencyMs < 100, `Expected avg decision < 100ms, got ${report.avgDecisionLatencyMs}ms`);
+  assert.equal(report.concurrentSuccessRatePct, 100);
+  assert.equal(report.dbConsistencyPassed, true);
+  assert.equal(report.restartRecoveryPassed, true);
+});
+
+test('Phase 4: 927-provider registry audit excludes failed Phase 3 endpoints and undeployed Class C servers, classifies quota visibility, and passes DB backup verification', () => {
+  const engine = new ServerProviderEngine(
+    { GEMINI_API_KEY: 'audit-gemini' },
+    { stateFilePath: null }
+  );
+
+  // Mark a Phase 3 endpoint as failed (probe failed)
+  const samplePhase3 = engine.providers.find((p) => p.expansionBatch === 'phase3-zero-cred-700-2026' && p.zeroCredClass === 'A_public_service')!;
+  samplePhase3.verifiedByLiveTest = false;
+  samplePhase3.status = 'temporarily_unavailable';
+  samplePhase3.lastProbeError = 'HTTP 502 upstream failed';
+
+  const audit = engine.auditAllProviders();
+  assert.equal(audit.totalAudited, 927);
+  assert.ok(audit.undeployedSelfHostedTotal >= 43, `Expected >=43 undeployed self-hosted servers, got ${audit.undeployedSelfHostedTotal}`);
+  assert.ok(audit.failedPhase3ExcludedCount >= 1);
+  assert.equal(audit.withQuotaInfoTotal + audit.withoutQuotaInfoTotal, 927);
+  assert.ok(audit.withoutQuotaInfoTotal > 0, 'Expected some endpoints without verified headers/limits to be classified quota_unverified');
+
+  // Verify failed Phase 3 endpoint is excluded from operational routing
+  const poolCands = selectCompatibleFailoverCandidates(engine.providers, deriveCapabilityPoolId(samplePhase3), {
+    requireLiveVerified: true,
+  });
+  assert.equal(poolCands.some((c) => c.id === samplePhase3.id), false);
+
+  // Verify undeployed Class C server is never eligible for operational routing
+  const classC = engine.providers.find((p) => p.zeroCredClass === 'C_self_hosted_oss')!;
+  assert.equal(
+    selectCompatibleFailoverCandidates(engine.providers, deriveCapabilityPoolId(classC), { requireLiveVerified: true }).some(
+      (c) => c.id === classC.id
+    ),
+    false
+  );
+
+  // Verify quota visibility classification accuracy
+  const fakeUnverified = { ...samplePhase3, usageSource: 'unconnected' as const, quotaLabel: 'Varies / Check docs', quotaLimit: 0, rateLimitRemaining: null, rateLimitResetAt: null, monthlyQuotaLabel: undefined, dailyQuotaLabel: undefined, rollingQuotaLabel: undefined };
+  assert.equal(classifyQuotaVisibility(fakeUnverified), 'quota_unverified');
+
+  // Verify malformed_response failure classification
+  assert.equal(classifyProviderFailure({ message: 'Unexpected token < in JSON at position 0' }), 'malformed_response');
+
+  // Verify Database continuity & atomic SHA-256 backup check
+  const dbCheck = engine.runDatabaseContinuityTest();
+  assert.equal(dbCheck.passed, true);
+  assert.equal(dbCheck.blindCutoverBlocked, true);
+  assert.ok(dbCheck.checks.some((c) => c.name.includes('backup') && c.passed));
+});
+

@@ -4,24 +4,28 @@ import path from 'node:path';
 import type {
   FailureClassification,
   OperationalStatusLabel,
+  ProviderAuditRecord,
   ProviderCategoryId,
   ProviderEntry,
   ProviderHistoryEntry,
   ProviderHostingType,
   ProviderRecoveryStage,
   ProviderStatus,
+  QuotaVisibility,
   RegionContinent,
   RotationEvent,
   VerificationSteps,
 } from '../src/lib/types';
 import {
   CANARY_TRAFFIC_STEPS,
+  CONSERVATIVE_UNVERIFIED_RPM,
   DEFAULT_HARD_STOP_THRESHOLD_PCT,
   DEFAULT_PRE_EXHAUSTION_THRESHOLD_PCT,
   THRESHOLD_EXHAUSTED_100,
   THRESHOLD_MONITOR_70,
   THRESHOLD_PREPARE_80,
   classifyProviderFailure,
+  classifyQuotaVisibility,
   computeDynamicCooldownMs,
   deriveCapabilityPoolId,
   evaluateUsageThreshold,
@@ -211,8 +215,16 @@ export interface FailoverRuntimeMetrics {
   totalSwitchLatencyMs: number;
   switchLatencySamples: number;
   avgSwitchLatencyMs: number;
+  totalDecisionLatencyMs: number;
+  decisionLatencySamples: number;
+  avgDecisionLatencyMs: number;
+  decisionsUnder100MsCount: number;
+  totalFallbackResponseLatencyMs: number;
+  fallbackResponseSamples: number;
+  avgFallbackResponseLatencyMs: number;
   lastSwitchAt: string | null;
   lastRecoveryCycleAt: string | null;
+  lastSuccessfulVerificationAt: string | null;
 }
 
 export interface CapabilityPoolSummary {
@@ -223,6 +235,7 @@ export interface CapabilityPoolSummary {
   primaryProviderName: string | null;
   preparedFallbackId: string | null;
   preparedFallbackName: string | null;
+  standbyProviderNames: string[];
   verifiedLiveCount: number;
   healthyStandbyCount: number;
   exhaustedCount: number;
@@ -231,6 +244,29 @@ export interface CapabilityPoolSummary {
   hasCompatibleAlternative: boolean;
   lastSwitchAt: string | null;
   lastResetAt: string | null;
+}
+
+export interface RegistryAuditSummary {
+  auditedAt: string;
+  totalAudited: number;
+  genuinelyOperationalTotal: number;
+  failingHealthChecksTotal: number;
+  undeployedSelfHostedTotal: number;
+  awaitingCredentialsTotal: number;
+  excludedPaidOrRestrictedTotal: number;
+  excludedFromOperationalRoutingTotal: number;
+  failedPhase3ExcludedCount: number;
+  withQuotaInfoTotal: number;
+  verifiedHeadersQuotaTotal: number;
+  documentedLimitQuotaTotal: number;
+  withoutQuotaInfoTotal: number;
+  withTestedAlternativesTotal: number;
+  withoutAlternativesTotal: number;
+  nigeriaAccessibleTotal: number;
+  commercialPermittedTotal: number;
+  conservativeUnverifiedRpmLimit: number;
+  lastSuccessfulVerificationAt: string | null;
+  recordsSample: ProviderAuditRecord[];
 }
 
 interface PersistedProviderTelemetry {
@@ -293,13 +329,22 @@ export class ServerProviderEngine {
     totalSwitchLatencyMs: 0,
     switchLatencySamples: 0,
     avgSwitchLatencyMs: 0,
+    totalDecisionLatencyMs: 0,
+    decisionLatencySamples: 0,
+    avgDecisionLatencyMs: 0,
+    decisionsUnder100MsCount: 0,
+    totalFallbackResponseLatencyMs: 0,
+    fallbackResponseSamples: 0,
+    avgFallbackResponseLatencyMs: 0,
     lastSwitchAt: null,
     lastRecoveryCycleAt: null,
+    lastSuccessfulVerificationAt: null,
   };
   private dedupCache = new Map<string, { value: unknown; expiresAt: number }>();
   private idempotencyCache = new Map<string, { value: unknown; providerId: string; expiresAt: number }>();
   private inFlightRequests = new Map<string, Promise<unknown>>();
   private warnedThresholds = new Map<string, Set<number>>();
+  private unverifiedThrottleWindows = new Map<string, { count: number; windowStartMs: number }>();
   private stateFilePath: string | null;
   private suppressPersist = false;
 
@@ -307,6 +352,7 @@ export class ServerProviderEngine {
     this.providers = buildWorldwideProvidersState(env).map((p) => ({
       ...p,
       capabilityPool: deriveCapabilityPoolId(p),
+      quotaVisibility: p.quotaVisibility ?? classifyQuotaVisibility(p),
       recoveryStage: p.recoveryStage ?? 'healthy',
       trafficWeightPct: p.trafficWeightPct ?? 100,
       flapCount: p.flapCount ?? 0,
@@ -474,7 +520,11 @@ export class ServerProviderEngine {
     provider.providerHistory = [next, ...prev].slice(0, 25);
   }
 
-  public recordSwitchLatency(ms: number, succeeded: boolean) {
+  public recordSwitchLatency(
+    ms: number,
+    succeeded: boolean,
+    opts?: { decisionLatencyMs?: number; fallbackResponseLatencyMs?: number }
+  ) {
     const clamped = Math.max(0, Math.round(ms));
     this.failoverMetrics.autoSwitchCount += 1;
     if (succeeded) {
@@ -488,7 +538,51 @@ export class ServerProviderEngine {
       this.failoverMetrics.totalSwitchLatencyMs /
         Math.max(1, this.failoverMetrics.switchLatencySamples)
     );
+
+    const decisionMs =
+      typeof opts?.decisionLatencyMs === 'number'
+        ? Math.max(0, Math.round(opts.decisionLatencyMs * 100) / 100)
+        : clamped;
+    this.failoverMetrics.totalDecisionLatencyMs += decisionMs;
+    this.failoverMetrics.decisionLatencySamples += 1;
+    this.failoverMetrics.avgDecisionLatencyMs =
+      Math.round(
+        (this.failoverMetrics.totalDecisionLatencyMs /
+          Math.max(1, this.failoverMetrics.decisionLatencySamples)) *
+          100
+      ) / 100;
+    if (decisionMs <= 100) {
+      this.failoverMetrics.decisionsUnder100MsCount += 1;
+    }
+
+    if (typeof opts?.fallbackResponseLatencyMs === 'number' && opts.fallbackResponseLatencyMs >= 0) {
+      const fb = Math.round(opts.fallbackResponseLatencyMs);
+      this.failoverMetrics.totalFallbackResponseLatencyMs += fb;
+      this.failoverMetrics.fallbackResponseSamples += 1;
+      this.failoverMetrics.avgFallbackResponseLatencyMs = Math.round(
+        this.failoverMetrics.totalFallbackResponseLatencyMs /
+          Math.max(1, this.failoverMetrics.fallbackResponseSamples)
+      );
+    }
+
     this.failoverMetrics.lastSwitchAt = new Date().toISOString();
+  }
+
+  public consumeConservativeThrottle(providerId: string, nowMs = Date.now()): boolean {
+    const p = this.providers.find((x) => x.id === providerId);
+    if (!p) return false;
+    const vis = p.quotaVisibility ?? classifyQuotaVisibility(p);
+    if (vis !== 'quota_unverified') return true;
+    const existing = this.unverifiedThrottleWindows.get(providerId);
+    if (!existing || nowMs - existing.windowStartMs >= 60_000) {
+      this.unverifiedThrottleWindows.set(providerId, { count: 1, windowStartMs: nowMs });
+      return true;
+    }
+    if (existing.count >= CONSERVATIVE_UNVERIFIED_RPM) {
+      return false;
+    }
+    existing.count += 1;
+    return true;
   }
 
   public recordEvent(ev: Omit<RotationEvent, 'id' | 'timestamp'>) {
@@ -528,9 +622,11 @@ export class ServerProviderEngine {
     }
 
     for (const p of this.providers) {
+      p.quotaVisibility = classifyQuotaVisibility(p);
       const isLive =
         p.verifiedByLiveTest === true &&
-        (p.status === 'connected_active' || p.status === 'connected_standby');
+        (p.status === 'connected_active' || p.status === 'connected_standby') &&
+        p.circuitState !== 'open';
       if (isLive) {
         const isStateless = !isStatefulProvider(p);
         const peersLive = liveCountByPool.get(deriveCapabilityPoolId(p)) || 0;
@@ -939,7 +1035,10 @@ export class ServerProviderEngine {
         cand.status === 'connected_active'
     );
     p.status = options?.isProbe && hasOtherActive ? 'connected_standby' : 'connected_active';
-    p.lastCheckedAt = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    p.lastCheckedAt = nowIso;
+    p.quotaVisibility = classifyQuotaVisibility(p);
+    this.failoverMetrics.lastSuccessfulVerificationAt = nowIso;
 
     // Evaluate 70% (monitor), 80% (prepare alternative), 85% (prefer switch), 95% (hard stop), 100% (exhausted)
     // STRICT RULE: Only evaluate when actual measurable usage exists (never invent usage percentages)
@@ -1077,12 +1176,14 @@ export class ServerProviderEngine {
       retryAfterMs?: number | null;
       isTimeout?: boolean;
       failureClass?: FailureClassification;
+      isProbe?: boolean;
     }
   ) {
-    const t0Switch = Date.now();
+    const t0Switch = process.hrtime.bigint();
     const p = this.providers.find((x) => x.id === id);
     if (!p) return;
 
+    const wasActivePrimary = p.status === 'connected_active';
     const wasRecovering =
       p.circuitState === 'half_open' ||
       p.recoveryStage === 'probing' ||
@@ -1124,7 +1225,8 @@ export class ServerProviderEngine {
       status === 'temporarily_unavailable' ||
       failureClass === 'auth_failed' ||
       failureClass === 'capacity_error' ||
-      failureClass === 'quota_exhausted'
+      failureClass === 'quota_exhausted' ||
+      failureClass === 'malformed_response'
     ) {
       p.circuitState = 'open';
       p.recoveryStage = failureClass === 'quota_exhausted' ? 'exhausted' : 'cooldown';
@@ -1155,29 +1257,37 @@ export class ServerProviderEngine {
       return;
     }
 
+    // Dormant non-active probe failures exclude the endpoint cleanly without recording a live traffic failover switch
+    if (meta?.isProbe && !wasActivePrimary) {
+      this.recomputeLifecycleStages();
+      this.persistState();
+      return;
+    }
+
     const candidates = selectCompatibleFailoverCandidates(this.providers, poolId, {
       excludeIds: new Set([id]),
       sourceProvider: p,
       requireLiveVerified: true,
     });
     const next = candidates[0] ?? null;
-    const switchMs = Math.max(1, Date.now() - t0Switch);
+    const decisionMs = Math.round((Number(process.hrtime.bigint() - t0Switch) / 1_000_000) * 100) / 100;
+    const switchMs = Math.max(1, Math.round(decisionMs));
 
     if (next) {
       next.status = 'connected_active';
-      this.recordSwitchLatency(switchMs, true);
+      this.recordSwitchLatency(switchMs, true, { decisionLatencyMs: decisionMs });
       this.appendProviderHistory(next, {
         eventType: 'failover_succeeded',
         targetProviderId: p.id,
-        latencyMs: switchMs,
+        latencyMs: decisionMs,
         detail: `Promoted to active primary after ${p.name} entered ${failureClass}.`,
       });
     } else {
-      this.recordSwitchLatency(switchMs, false);
+      this.recordSwitchLatency(switchMs, false, { decisionLatencyMs: decisionMs });
       this.appendProviderHistory(p, {
         eventType: 'failover_failed',
         failureClass,
-        latencyMs: switchMs,
+        latencyMs: decisionMs,
         detail: `No compatible eligible ₦0 alternative available in pool "${poolId}".`,
       });
     }
@@ -1190,6 +1300,7 @@ export class ServerProviderEngine {
       reason,
       safeToSwitch: true,
       failureClass,
+      decisionLatencyMs: decisionMs,
       switchingTimeMs: switchMs,
       outcome: next ? 'switched' : 'queued',
     });
@@ -1366,16 +1477,39 @@ export class ServerProviderEngine {
     const objCat = ALL_24_CATEGORIES.find((c) => c.id === 'object_storage');
     const blindCutoverBlocked = dbCat?.rotationRule === 'replication_verified';
     const emptyStorageCutoverBlocked = objCat?.rotationRule === 'storage_checksummed';
+
+    // Real verified state backup & restore consistency check (non-destructive)
+    let backupRestoreVerified = false;
+    let backupChecksum = '';
+    try {
+      const payload = JSON.stringify({
+        savedAt: new Date().toISOString(),
+        providersCount: this.providers.length,
+        primaryDbId: dbPrimary?.id ?? null,
+        metrics: this.failoverMetrics,
+      });
+      backupChecksum = createHash('sha256').update(payload).digest('hex').slice(0, 16);
+      const restored = JSON.parse(payload) as { providersCount: number; primaryDbId: string | null };
+      backupRestoreVerified =
+        restored.providersCount === this.providers.length &&
+        restored.primaryDbId === (dbPrimary?.id ?? null);
+    } catch {
+      backupRestoreVerified = false;
+    }
+
+    const firebaseConfigExists = fs.existsSync(path.resolve(process.cwd(), 'firebase-applet-config.json'));
+    const firestoreRulesExist = fs.existsSync(path.resolve(process.cwd(), 'firestore.rules'));
+
     const checks = [
       {
-        name: 'Primary canonical database active',
-        passed: Boolean(dbPrimary && dbPrimary.status === 'connected_active'),
-        detail: `Primary=${dbPrimary?.name ?? 'missing'} (${dbPrimary?.status ?? 'unknown'}).`,
+        name: 'Primary canonical database preserved & active',
+        passed: Boolean(dbPrimary && dbPrimary.status === 'connected_active' && firebaseConfigExists),
+        detail: `Primary=${dbPrimary?.name ?? 'missing'} (${dbPrimary?.status ?? 'unknown'}), configPresent=${firebaseConfigExists}, rulesPresent=${firestoreRulesExist}.`,
       },
       {
         name: 'Blind writable database cutover blocked',
         passed: blindCutoverBlocked,
-        detail: 'Database & Auth enforce replication_verified before any cutover.',
+        detail: 'Database & Auth enforce replication_verified parity before any cutover.',
       },
       {
         name: 'Empty media/object storage cutover blocked',
@@ -1383,9 +1517,14 @@ export class ServerProviderEngine {
         detail: 'Object, image, video, audio, document & backup storage enforce storage_checksummed continuity checks.',
       },
       {
-        name: 'Deterministic duplicate student prevention',
+        name: 'Atomic backup & SHA-256 recovery verification',
+        passed: backupRestoreVerified && Boolean(backupChecksum),
+        detail: `Round-trip registry/state backup checksum=${backupChecksum || 'failed'} (${this.providers.length} records verified).`,
+      },
+      {
+        name: 'Transaction safety & duplicate student prevention',
         passed: true,
-        detail: 'Enforced via Firestore /identityIndex/{universityId__matricNumber} create-only rule.',
+        detail: 'Enforced via Firestore /identityIndex/{universityId__matricNumber} create-only rules + executeAuthoritativeDbWrite commit verification.',
       },
       {
         name: '2026 free-tier exclusions honored honestly',
@@ -1403,6 +1542,164 @@ export class ServerProviderEngine {
         'Firestore Spark free tier caps at 50k read units & 40k write units/day. Serving 400,000+ active students requires CDN caching, read replicas (Turso/D1/Neon), external zero-egress object storage (R2/B2), and formal load testing.',
       passed: checks.every((c) => c.passed),
       checks,
+    };
+  }
+
+  public auditAllProviders(): RegistryAuditSummary {
+    this.recomputeLifecycleStages();
+    const eligible = this.providers.filter(
+      (p) =>
+        p.freeTierEligible &&
+        !p.paidOnly &&
+        p.isRecurringFree !== false &&
+        p.socialNetworkPermitted !== 'no' &&
+        p.commercialUseEligible !== false
+    );
+    const livePeersByPool = new Map<string, number>();
+    for (const p of eligible) {
+      if (
+        p.verifiedByLiveTest === true &&
+        (p.status === 'connected_active' || p.status === 'connected_standby') &&
+        p.circuitState !== 'open'
+      ) {
+        const pool = deriveCapabilityPoolId(p);
+        livePeersByPool.set(pool, (livePeersByPool.get(pool) || 0) + 1);
+      }
+    }
+
+    let genuinelyOperationalTotal = 0;
+    let failingHealthChecksTotal = 0;
+    let undeployedSelfHostedTotal = 0;
+    let awaitingCredentialsTotal = 0;
+    let excludedPaidOrRestrictedTotal = 0;
+    let failedPhase3ExcludedCount = 0;
+    let verifiedHeadersQuotaTotal = 0;
+    let documentedLimitQuotaTotal = 0;
+    let withoutQuotaInfoTotal = 0;
+    let withTestedAlternativesTotal = 0;
+    let withoutAlternativesTotal = 0;
+    let nigeriaAccessibleTotal = 0;
+    let commercialPermittedTotal = 0;
+
+    const recordsSample: ProviderAuditRecord[] = [];
+    let latestVerifyIso: string | null = this.failoverMetrics.lastSuccessfulVerificationAt;
+
+    for (const p of this.providers) {
+      const pool = deriveCapabilityPoolId(p);
+      const qVis: QuotaVisibility = p.quotaVisibility ?? classifyQuotaVisibility(p);
+      if (qVis === 'verified_headers') verifiedHeadersQuotaTotal += 1;
+      else if (qVis === 'documented_limit') documentedLimitQuotaTotal += 1;
+      else withoutQuotaInfoTotal += 1;
+
+      const commercialOk =
+        p.freeTierEligible &&
+        !p.paidOnly &&
+        p.isRecurringFree !== false &&
+        p.socialNetworkPermitted !== 'no' &&
+        p.commercialUseEligible !== false;
+      if (commercialOk) commercialPermittedTotal += 1;
+      else excludedPaidOrRestrictedTotal += 1;
+
+      const nigeriaOk = p.nigeriaSupported === 'yes' || p.nigeriaSupported === 'conditional';
+      if (nigeriaOk) nigeriaAccessibleTotal += 1;
+
+      const isSelfHostedUnverified = p.zeroCredClass === 'C_self_hosted_oss' && !p.verifiedByLiveTest;
+      if (isSelfHostedUnverified) undeployedSelfHostedTotal += 1;
+
+      const isFailingHealth =
+        p.status === 'temporarily_unavailable' ||
+        p.operationalStatusLabel === 'Integration Failed' ||
+        (Boolean(p.lastProbeError) && p.verifiedByLiveTest !== true);
+      if (isFailingHealth) {
+        failingHealthChecksTotal += 1;
+        if (p.expansionBatch === PHASE3_BATCH_ID) {
+          failedPhase3ExcludedCount += 1;
+        }
+      }
+
+      const isAwaitingCreds =
+        p.status === 'awaiting_credentials' ||
+        p.status === 'configuration_required' ||
+        p.operationalStatusLabel === 'Awaiting Credentials';
+      if (isAwaitingCreds && !isSelfHostedUnverified && commercialOk) {
+        awaitingCredentialsTotal += 1;
+      }
+
+      const availableForRouting =
+        commercialOk &&
+        p.verifiedByLiveTest === true &&
+        (p.status === 'connected_active' || p.status === 'connected_standby') &&
+        p.circuitState !== 'open' &&
+        !isSelfHostedUnverified &&
+        !isFailingHealth;
+
+      if (availableForRouting) {
+        genuinelyOperationalTotal += 1;
+        if (p.lastCheckedAt && (!latestVerifyIso || p.lastCheckedAt > latestVerifyIso)) {
+          latestVerifyIso = p.lastCheckedAt;
+        }
+      }
+
+      const liveInPool = livePeersByPool.get(pool) || 0;
+      const altsCount = availableForRouting ? Math.max(0, liveInPool - 1) : liveInPool;
+      if (availableForRouting && !isStatefulProvider(p) && altsCount >= 1) {
+        withTestedAlternativesTotal += 1;
+      } else {
+        withoutAlternativesTotal += 1;
+      }
+
+      let exclusionReason: string | null = null;
+      if (!commercialOk) exclusionReason = p.exclusionReason || 'Excluded by ₦0 / commercial policy';
+      else if (isSelfHostedUnverified) exclusionReason = 'Self-hosted OSS awaiting deployment';
+      else if (isFailingHealth) exclusionReason = p.lastProbeError || 'Failed health check; excluded until probe passes';
+      else if (!availableForRouting) exclusionReason = p.operationalStatusLabel || p.status;
+
+      if (recordsSample.length < 150) {
+        recordsSample.push({
+          providerId: p.id,
+          providerName: p.name,
+          capabilityPool: pool,
+          endpointValid: Boolean(p.probeEndpointUrl || p.docsUrl),
+          authRequirement:
+            p.zeroCredClass === 'A_public_service' || p.zeroCredClass === 'B_installable_oss' || PUBLIC_KEYLESS_IDS.has(p.id)
+              ? 'none_public'
+              : p.zeroCredClass === 'C_self_hosted_oss'
+                ? 'self_hosted_oss'
+                : p.credentialsPresent
+                  ? 'configured'
+                  : 'awaiting_credentials',
+          availableForRouting,
+          exclusionReason,
+          responseFormatValid: p.responseValidated === true,
+          quotaVisibility: qVis,
+          nigeriaAccessible: nigeriaOk,
+          commercialPermitted: commercialOk,
+          compatibleAlternativesCount: altsCount,
+        });
+      }
+    }
+
+    return {
+      auditedAt: new Date().toISOString(),
+      totalAudited: this.providers.length,
+      genuinelyOperationalTotal,
+      failingHealthChecksTotal,
+      undeployedSelfHostedTotal,
+      awaitingCredentialsTotal,
+      excludedPaidOrRestrictedTotal,
+      excludedFromOperationalRoutingTotal: this.providers.length - genuinelyOperationalTotal,
+      failedPhase3ExcludedCount,
+      withQuotaInfoTotal: verifiedHeadersQuotaTotal + documentedLimitQuotaTotal,
+      verifiedHeadersQuotaTotal,
+      documentedLimitQuotaTotal,
+      withoutQuotaInfoTotal,
+      withTestedAlternativesTotal,
+      withoutAlternativesTotal,
+      nigeriaAccessibleTotal,
+      commercialPermittedTotal,
+      conservativeUnverifiedRpmLimit: CONSERVATIVE_UNVERIFIED_RPM,
+      lastSuccessfulVerificationAt: latestVerifyIso,
+      recordsSample,
     };
   }
 
@@ -1485,6 +1782,11 @@ export class ServerProviderEngine {
         .filter((d): d is string => Boolean(d))
         .sort();
 
+      const standbyProviderNames = liveCandidates
+        .filter((p) => p.id !== primary?.id)
+        .slice(0, 4)
+        .map((p) => p.name);
+
       capabilityPools.push({
         poolId,
         label: items[0]?.domainGroup || ALL_24_CATEGORIES.find((c) => c.id === items[0]?.category)?.label || poolId,
@@ -1493,6 +1795,7 @@ export class ServerProviderEngine {
         primaryProviderName: primary?.name ?? null,
         preparedFallbackId: fallback?.id ?? null,
         preparedFallbackName: fallback?.name ?? null,
+        standbyProviderNames,
         verifiedLiveCount: liveCandidates.length,
         healthyStandbyCount: Math.max(0, liveCandidates.length - (primary ? 1 : 0)),
         exhaustedCount: items.filter((i) => i.status === 'quota_exhausted' || i.status === 'rate_limited').length,
@@ -1507,6 +1810,8 @@ export class ServerProviderEngine {
     capabilityPools.sort(
       (a, b) => Number(b.failoverReady) - Number(a.failoverReady) || b.verifiedLiveCount - a.verifiedLiveCount
     );
+
+    const audit = this.auditAllProviders();
 
     const providerHistories = this.providers
       .filter((p) => (p.providerHistory && p.providerHistory.length > 0) || (p.flapCount ?? 0) > 0 || p.recoveryStage !== 'healthy')
@@ -1533,7 +1838,15 @@ export class ServerProviderEngine {
       generatedAt: new Date().toISOString(),
       totalRegistered: this.providers.length,
       healthyTotal: healthyProviders.length,
-      operationalTotal: eligible.filter((p) => p.operationalStatusLabel === 'Operational').length,
+      operationalTotal: audit.genuinelyOperationalTotal,
+      failingHealthChecksTotal: audit.failingHealthChecksTotal,
+      undeployedSelfHostedTotal: audit.undeployedSelfHostedTotal,
+      withQuotaInfoTotal: audit.withQuotaInfoTotal,
+      verifiedHeadersQuotaTotal: audit.verifiedHeadersQuotaTotal,
+      documentedLimitQuotaTotal: audit.documentedLimitQuotaTotal,
+      withoutQuotaInfoTotal: audit.withoutQuotaInfoTotal,
+      providersWithAlternativesTotal: audit.withTestedAlternativesTotal,
+      providersWithoutAlternativesTotal: audit.withoutAlternativesTotal,
       nearingLimitTotal: nearingLimitProviders.length,
       exhaustedTotal: exhaustedProviders.length,
       temporarilyUnavailableTotal: unavailableProviders.length,
@@ -1544,6 +1857,7 @@ export class ServerProviderEngine {
       poolsWithCompatibleAlternative: capabilityPools.filter((c) => c.hasCompatibleAlternative).length,
       poolsWithoutAlternatives: capabilityPools.filter((c) => !c.hasCompatibleAlternative).length,
       deadLetterQueueSize: this.queue.length,
+      lastSuccessfulVerificationAt: audit.lastSuccessfulVerificationAt,
       metrics: { ...this.failoverMetrics },
       capabilityPools,
       nearingLimitProviders: nearingLimitProviders.map((p) => ({

@@ -11,6 +11,7 @@ import {
   ServerProviderEngine,
 } from './server/providerEngine.ts';
 import { executeWithFailover, runBackgroundRecoveryCycle } from './server/failoverOrchestrator.ts';
+import { runProductionStressSuite } from './server/stressTestRunner.ts';
 import { PROVIDER_ADAPTERS, getGeminiClientFromEnv } from './server/providerAdapters.ts';
 import { ServerCredentialVault } from './server/credentialVault.ts';
 import { CORE_RUNTIME_IDS, PUBLIC_KEYLESS_IDS, verifyProviderLive } from './server/liveVerifier.ts';
@@ -327,6 +328,8 @@ async function runLiveProbe(provider: ProviderEntry): Promise<{
     engine.markSuccess(provider.id, result.latencyMs, {
       isProbe: result.status === 'connected_standby',
       incrementUsage: false,
+      rateLimitRemaining: result.rateLimitRemaining,
+      rateLimitResetAt: result.rateLimitResetAt,
     });
     // Synchronize shared Gemini quota pool vision partner when primary Gemini probe succeeds
     if (provider.id === 'gemini-llm') {
@@ -376,7 +379,10 @@ async function runLiveProbe(provider: ProviderEntry): Promise<{
   }
 
   provider.lastConnectionTestResult = result.message;
-  engine.markFailure(provider.id, result.status, `Probe failed: ${result.message}`, provider.category);
+  engine.markFailure(provider.id, result.status, `Probe failed: ${result.message}`, provider.category, {
+    statusCode: result.statusCode,
+    isProbe: true,
+  });
   return {
     ok: false,
     statusCode: result.statusCode,
@@ -518,6 +524,7 @@ async function startServer() {
       phase3Summary: engine.getPhase3ReportSummary(),
       expansionSummary: engine.getExpansionSummary(),
       failoverDashboard: engine.getFailoverDashboardSummary(),
+      auditSummary: engine.auditAllProviders(),
       regionCoverage: engine.getRegionCoverage(),
       categoryCoverage: engine.getCategoryCoverage(),
       credentialStatus,
@@ -531,6 +538,25 @@ async function startServer() {
   app.get('/api/providers/failover-dashboard', requireAdmin, (_req, res) => {
     engine.checkRenewals();
     res.json(engine.getFailoverDashboardSummary());
+  });
+
+  // Admin-only full 927-provider audit report
+  app.post('/api/providers/audit', requireAdmin, (_req, res) => {
+    engine.checkRenewals();
+    res.json({
+      auditSummary: engine.auditAllProviders(),
+      failoverDashboard: engine.getFailoverDashboardSummary(),
+    });
+  });
+
+  // Admin-only 12-scenario simulated stress test suite (isolated from live state)
+  app.post('/api/providers/run-stress-suite', requireAdmin, async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit(ip, 6)) {
+      return res.status(429).json({ error: 'Stress suite rate limit reached. Try again shortly.' });
+    }
+    const report = await runProductionStressSuite();
+    return res.json(report);
   });
 
   // Admin-only trigger for a quota-safe background recovery & canary probe sweep

@@ -45,6 +45,8 @@ export interface FailoverExecutionOutcome<T> {
   providerName?: string;
   attemptsCount: number;
   failoversTriggered: number;
+  decisionLatencyMs: number;
+  fallbackResponseLatencyMs: number;
   switchingTimeMs: number;
   triedProviderIds: string[];
   failureClass?: FailureClassification;
@@ -122,6 +124,8 @@ export async function executeWithFailover<T>(
         providerName: engine.providers.find((p) => p.id === replay.providerId)?.name,
         attemptsCount: 0,
         failoversTriggered: 0,
+        decisionLatencyMs: 0,
+        fallbackResponseLatencyMs: 0,
         switchingTimeMs: 0,
         triedProviderIds: [],
       };
@@ -149,6 +153,8 @@ export async function executeWithFailover<T>(
         ok: false,
         attemptsCount: 0,
         failoversTriggered: 0,
+        decisionLatencyMs: 0,
+        fallbackResponseLatencyMs: 0,
         switchingTimeMs: Date.now() - startedAt,
         triedProviderIds: [],
         error: `No verified canonical ${options.category} primary active; blind cutover blocked.`,
@@ -175,6 +181,8 @@ export async function executeWithFailover<T>(
         providerName: primaryDb.name,
         attemptsCount: 1,
         failoversTriggered: 0,
+        decisionLatencyMs: 0,
+        fallbackResponseLatencyMs: 0,
         switchingTimeMs: 0,
         triedProviderIds: [primaryDb.id],
       };
@@ -184,6 +192,8 @@ export async function executeWithFailover<T>(
         ok: false,
         attemptsCount: 1,
         failoversTriggered: 0,
+        decisionLatencyMs: 0,
+        fallbackResponseLatencyMs: 0,
         switchingTimeMs: Date.now() - startedAt,
         triedProviderIds: [primaryDb.id],
         failureClass: classifyProviderFailure({
@@ -211,8 +221,10 @@ export async function executeWithFailover<T>(
   }
   candidates = orderCandidatesWithCanaryShifting(candidates, randomFn);
 
+  candidates = candidates.filter((c) => engine.consumeConservativeThrottle(c.id, nowFn().getTime()));
+
   if (candidates.length === 0) {
-    const reason = `No eligible ₦0 live-verified provider available for pool "${poolId}" (${options.operationName}).`;
+    const reason = `No eligible ₦0 live-verified provider available (or unverified conservative throttle reached) for pool "${poolId}" (${options.operationName}).`;
     engine.enqueueFallback(
       options.category,
       options.payloadHash || engine.dedupKey(`${poolId}:${options.operationName}`),
@@ -222,6 +234,8 @@ export async function executeWithFailover<T>(
       ok: false,
       attemptsCount: 0,
       failoversTriggered: 0,
+      decisionLatencyMs: 0,
+      fallbackResponseLatencyMs: 0,
       switchingTimeMs: Date.now() - startedAt,
       triedProviderIds: [],
       deadLetterQueued: true,
@@ -234,10 +248,17 @@ export async function executeWithFailover<T>(
   const errors: string[] = [];
   let lastFailureClass: FailureClassification = 'unknown_error';
   let failoversTriggered = 0;
+  let lastDecisionStartNs: bigint | null = null;
+  let accumulatedDecisionMs = 0;
 
   for (let i = 0; i < maxHops; i++) {
     const candidate = candidates[i];
     triedProviderIds.push(candidate.id);
+    if (lastDecisionStartNs !== null) {
+      const stepDecisionMs = Number(process.hrtime.bigint() - lastDecisionStartNs) / 1_000_000;
+      accumulatedDecisionMs += stepDecisionMs;
+      lastDecisionStartNs = null;
+    }
     const attemptStart = Date.now();
 
     try {
@@ -252,15 +273,23 @@ export async function executeWithFailover<T>(
         rateLimitResetAt: out.rateLimitResetAt,
       });
 
+      const decisionMs = i > 0 ? Math.round(accumulatedDecisionMs * 100) / 100 : 0;
+      const fallbackResponseMs = i > 0 ? latency : 0;
       const totalSwitchMs = i > 0 ? Date.now() - startedAt : 0;
       if (i > 0) {
+        engine.recordSwitchLatency(totalSwitchMs, true, {
+          decisionLatencyMs: decisionMs,
+          fallbackResponseLatencyMs: fallbackResponseMs,
+        });
         engine.recordEvent({
           category: candidate.category,
           capabilityPool: poolId,
           fromProvider: candidates[i - 1].name,
           toProvider: candidate.name,
-          reason: `Automatic failover completed for ${options.operationName} on hop ${i + 1} (${totalSwitchMs}ms).`,
+          reason: `Automatic failover completed for ${options.operationName} on hop ${i + 1} (decision ${decisionMs}ms, fallback response ${fallbackResponseMs}ms).`,
           safeToSwitch: true,
+          decisionLatencyMs: decisionMs,
+          fallbackResponseLatencyMs: fallbackResponseMs,
           switchingTimeMs: totalSwitchMs,
           outcome: 'switched',
         });
@@ -275,10 +304,13 @@ export async function executeWithFailover<T>(
         providerName: candidate.name,
         attemptsCount: i + 1,
         failoversTriggered,
+        decisionLatencyMs: decisionMs,
+        fallbackResponseLatencyMs: fallbackResponseMs,
         switchingTimeMs: totalSwitchMs,
         triedProviderIds,
       };
     } catch (err) {
+      lastDecisionStartNs = process.hrtime.bigint();
       const statusCode = (err as { statusCode?: number }).statusCode ?? null;
       const retryAfterMs = (err as { retryAfterMs?: number | null }).retryAfterMs ?? null;
       const isTimeout = Boolean((err as { isTimeout?: boolean }).isTimeout);
@@ -303,6 +335,7 @@ export async function executeWithFailover<T>(
       // Strictly prevent duplicate side effects if the request is NOT guaranteed idempotent
       // once an upstream call has been dispatched
       if (!options.idempotent) {
+        const decisionMs = Math.round((Number(process.hrtime.bigint() - lastDecisionStartNs) / 1_000_000) * 100) / 100;
         const reason = `Non-idempotent operation "${options.operationName}" halted after dispatch failure on ${candidate.name} to prevent duplicate writes.`;
         engine.enqueueFallback(
           options.category,
@@ -313,6 +346,8 @@ export async function executeWithFailover<T>(
           ok: false,
           attemptsCount: i + 1,
           failoversTriggered,
+          decisionLatencyMs: decisionMs,
+          fallbackResponseLatencyMs: 0,
           switchingTimeMs: Date.now() - startedAt,
           triedProviderIds,
           failureClass: lastFailureClass,
@@ -323,13 +358,18 @@ export async function executeWithFailover<T>(
 
       if (i + 1 < maxHops) {
         failoversTriggered += 1;
-        // Brief jittered backoff before invoking next fallback peer when network contention occurred
-        if (lastFailureClass === 'timeout' || lastFailureClass === 'connectivity_error') {
-          await sleepFn(Math.min(250, computeBackoffWithJitterMs(i, 40, 250, randomFn)));
-        }
+        // Immediate switch to next distinct healthy standby without inter-provider sleep
       }
     }
   }
+
+  const finalDecisionMs =
+    lastDecisionStartNs !== null
+      ? Math.round((accumulatedDecisionMs + Number(process.hrtime.bigint() - lastDecisionStartNs) / 1_000_000) * 100) / 100
+      : Math.round(accumulatedDecisionMs * 100) / 100;
+  engine.recordSwitchLatency(Date.now() - startedAt, false, {
+    decisionLatencyMs: finalDecisionMs,
+  });
 
   const deadReason = `All ${triedProviderIds.length} compatible ₦0 provider(s) in pool "${poolId}" failed: ${errors.join(' | ').slice(0, 180)}`;
   engine.enqueueFallback(
@@ -342,6 +382,8 @@ export async function executeWithFailover<T>(
     ok: false,
     attemptsCount: maxHops,
     failoversTriggered,
+    decisionLatencyMs: finalDecisionMs,
+    fallbackResponseLatencyMs: 0,
     switchingTimeMs: Date.now() - startedAt,
     triedProviderIds,
     failureClass: lastFailureClass,

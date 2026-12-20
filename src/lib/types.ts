@@ -467,11 +467,32 @@ export type FailureClassification =
   | 'rate_limited'
   | 'quota_exhausted'
   | 'timeout'
+  | 'malformed_response'
   | 'capacity_error'
   | 'auth_failed'
   | 'connectivity_error'
   | 'upstream_5xx'
   | 'unknown_error';
+
+export type QuotaVisibility =
+  | 'verified_headers'
+  | 'documented_limit'
+  | 'quota_unverified';
+
+export interface ProviderAuditRecord {
+  providerId: string;
+  providerName: string;
+  capabilityPool: string;
+  endpointValid: boolean;
+  authRequirement: 'none_public' | 'self_hosted_oss' | 'configured' | 'awaiting_credentials';
+  availableForRouting: boolean;
+  exclusionReason: string | null;
+  responseFormatValid: boolean;
+  quotaVisibility: QuotaVisibility;
+  nigeriaAccessible: boolean;
+  commercialPermitted: boolean;
+  compatibleAlternativesCount: number;
+}
 
 export type ProviderRecoveryStage =
   | 'healthy'
@@ -593,6 +614,7 @@ export interface ProviderEntry {
   lastCheckedAt: string | null;
   // Intelligent Failover & Controlled Recovery state
   capabilityPool?: string;
+  quotaVisibility?: QuotaVisibility;
   recoveryStage?: ProviderRecoveryStage;
   trafficWeightPct?: number;
   cooldownUntil?: string | null;
@@ -616,6 +638,8 @@ export interface RotationEvent {
   safeToSwitch: boolean;
   preExhaustion?: boolean;
   failureClass?: FailureClassification;
+  decisionLatencyMs?: number;
+  fallbackResponseLatencyMs?: number;
   switchingTimeMs?: number;
   outcome?: 'switched' | 'prepared' | 'recovered' | 'queued' | 'blocked' | 'info';
 }
