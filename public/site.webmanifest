@@ -1,0 +1,27 @@
+{
+  "name": "FACEPOI Campus",
+  "short_name": "FACEPOI Campus",
+  "description": "One Platform. Every Campus. Verified multi-university student social network, academic hub, marketplace, messaging, and FACEPOI Campus AI.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0A1628",
+  "theme_color": "#0A1628",
+  "icons": [
+    {
+      "src": "/facepoi-campus-logo-120.png",
+      "sizes": "120x120",
+      "type": "image/png"
+    },
+    {
+      "src": "/facepoi-campus-logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

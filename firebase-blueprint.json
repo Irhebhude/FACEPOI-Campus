@@ -1,0 +1,290 @@
+{
+  "entities": {
+    "University": {
+      "title": "University",
+      "description": "Multi-tenant university or tertiary institution entry in the central FACEPOI CAMPUS registry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 160 },
+        "shortName": { "type": "string", "maxLength": 24 },
+        "country": { "type": "string", "maxLength": 80 },
+        "region": { "type": "string", "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 80 },
+        "domain": { "type": "string", "maxLength": 120 },
+        "matricPattern": { "type": "string", "maxLength": 160 },
+        "matricExample": { "type": "string", "maxLength": 60 },
+        "verificationMode": { "type": "string", "enum": ["manual_review", "institutional_email", "authorized_api", "portal_check"] },
+        "partnershipStatus": { "type": "string", "enum": ["independent_community", "pending_authorization", "authorized_partner"] },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "name", "shortName", "country", "matricPattern", "matricExample", "verificationMode", "partnershipStatus", "active"]
+    },
+    "IdentityIndex": {
+      "title": "IdentityIndex",
+      "description": "Deterministic duplicate-prevention lock mapping universityId__matricNumber to a single ownerId.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "universityId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "universityId", "createdAt"]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Owner/admin-only private profile storing PII, email, and matriculation reference.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "universityId": { "type": "string", "maxLength": 64 },
+        "faculty": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 120 },
+        "level": { "type": "string", "maxLength": 24 },
+        "studentCategory": { "type": "string", "enum": ["current_student", "graduate_alumni", "postgraduate", "former_student"] },
+        "admissionYear": { "type": "integer", "minimum": 1950, "maximum": 2199 },
+        "matricNumber": { "type": "string", "maxLength": 64 },
+        "verificationStatus": { "type": "string", "enum": ["unverified", "pending", "manual_review", "verified", "rejected", "source_unavailable", "expired"] },
+        "role": { "type": "string", "enum": ["student", "moderator", "university_admin", "platform_owner"] },
+        "bio": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "fullName", "email", "universityId", "verificationStatus", "role", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII public campus identity card shown on posts and directories.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "handle": { "type": "string", "maxLength": 48 },
+        "universityId": { "type": "string", "maxLength": 64 },
+        "studentCategory": { "type": "string", "enum": ["current_student", "graduate_alumni", "postgraduate", "former_student"] },
+        "admissionYear": { "type": "integer", "minimum": 1950, "maximum": 2199 },
+        "verificationStatus": { "type": "string", "enum": ["unverified", "pending", "manual_review", "verified", "rejected", "source_unavailable", "expired"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "displayName", "handle", "universityId", "verificationStatus", "updatedAt"]
+    },
+    "CampusStory": {
+      "title": "CampusStory",
+      "description": "Short 24h visual campus story displayed above the feed.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "universityId": { "type": "string" },
+        "caption": { "type": "string", "maxLength": 200 },
+        "accentTheme": { "type": "string", "enum": ["navy", "blue", "cyan", "violet"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string" }
+      },
+      "required": ["authorId", "authorName", "universityId", "caption", "accentTheme", "createdAt", "expiresAt"]
+    },
+    "CampusPost": {
+      "title": "CampusPost",
+      "description": "University-scoped social feed post with engagement arrays and optional compressed media.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "universityId": { "type": "string" },
+        "category": { "type": "string", "enum": ["campus", "academic", "announcement", "journalism", "discussion"] },
+        "body": { "type": "string", "maxLength": 2000 },
+        "likesCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "repostsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "universityId", "category", "body", "createdAt", "updatedAt"]
+    },
+    "PostComment": {
+      "title": "PostComment",
+      "description": "Threaded reply stored under /posts/{postId}/comments.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "body": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "body", "createdAt"]
+    },
+    "AcademicResource": {
+      "title": "AcademicResource",
+      "description": "Lecture notes, past questions, study guides, and timetable metadata with optional SHA-256 checksum.",
+      "type": "object",
+      "properties": {
+        "contributorId": { "type": "string" },
+        "universityId": { "type": "string" },
+        "faculty": { "type": "string" },
+        "department": { "type": "string" },
+        "courseCode": { "type": "string" },
+        "title": { "type": "string" },
+        "resourceType": { "type": "string", "enum": ["lecture_note", "past_question", "study_guide", "timetable", "exam_notice"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["contributorId", "universityId", "faculty", "department", "courseCode", "title", "resourceType", "createdAt"]
+    },
+    "MarketplaceListing": {
+      "title": "MarketplaceListing",
+      "description": "Student buy/sell, service, accommodation, or roommate listing.",
+      "type": "object",
+      "properties": {
+        "sellerId": { "type": "string" },
+        "universityId": { "type": "string" },
+        "listingType": { "type": "string", "enum": ["product", "service", "accommodation", "roommate"] },
+        "title": { "type": "string" },
+        "priceNgn": { "type": "integer" },
+        "status": { "type": "string", "enum": ["active", "reserved", "sold", "flagged"] }
+      },
+      "required": ["sellerId", "universityId", "listingType", "title", "priceNgn", "status"]
+    },
+    "CampusEventItem": {
+      "title": "CampusEventItem",
+      "description": "Events, news, scholarships, internships, jobs, and lost & found entries.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "universityId": { "type": "string" },
+        "kind": { "type": "string", "enum": ["event", "news", "scholarship", "internship", "job", "lost_found"] },
+        "title": { "type": "string" },
+        "attendeeIds": { "type": "array" }
+      },
+      "required": ["authorId", "universityId", "kind", "title"]
+    },
+    "CustomProvider": {
+      "title": "CustomProvider",
+      "description": "Admin-registered infrastructure provider adapter extending the 24-category Resource Manager.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "freeTierEligible": { "type": "boolean" },
+        "status": { "type": "string" }
+      },
+      "required": ["id", "name", "category", "freeTierEligible", "status"]
+    },
+    "SupportRequest": {
+      "title": "SupportRequest",
+      "description": "Authenticated student support, bug report, or account deletion request.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "contactEmail": { "type": "string", "format": "email" },
+        "topic": { "type": "string", "enum": ["account", "verification", "technical", "report", "deletion", "other"] },
+        "subject": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["open", "reviewing", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "contactEmail", "topic", "subject", "message", "status", "createdAt"]
+    },
+    "FacultyDirectory": {
+      "title": "FacultyDirectory",
+      "description": "University-isolated faculty registry with optional verified matriculation prefix and provenance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 140 },
+        "universityId": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 140 },
+        "officialPrefix": { "type": "string", "maxLength": 24 },
+        "prefixStatus": { "type": "string", "enum": ["confirmed", "documented_historical", "unconfirmed"] },
+        "sourceNote": { "type": "string", "maxLength": 400 },
+        "verificationSourceUrl": { "type": "string", "maxLength": 300 },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
+        "verifiedBy": { "type": "string", "maxLength": 160 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "universityId", "name", "officialPrefix", "prefixStatus", "active"]
+    },
+    "DepartmentRule": {
+      "title": "DepartmentRule",
+      "description": "University-isolated department entry and matriculation validation rule with source provenance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 140 },
+        "universityId": { "type": "string", "maxLength": 64 },
+        "facultyName": { "type": "string", "maxLength": 140 },
+        "facultyPrefix": { "type": "string", "maxLength": 24 },
+        "departmentName": { "type": "string", "maxLength": 140 },
+        "deptCode": { "type": "string", "maxLength": 24 },
+        "codeStatus": { "type": "string", "enum": ["confirmed", "documented_historical", "alternative_historical", "unconfirmed", "historical_only", "no_independent_code"] },
+        "hasIndependentCode": { "type": "boolean" },
+        "applicableYears": { "type": "string", "maxLength": 80 },
+        "pattern": { "type": "string", "maxLength": 220 },
+        "example": { "type": "string", "maxLength": 80 },
+        "yearFormats": { "type": "string", "enum": ["2_digit", "4_digit", "both"] },
+        "serialDigits": { "type": "integer" },
+        "sourceNote": { "type": "string", "maxLength": 400 },
+        "verificationSourceUrl": { "type": "string", "maxLength": 300 },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
+        "verifiedBy": { "type": "string", "maxLength": 160 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "universityId", "facultyName", "facultyPrefix", "departmentName", "deptCode", "codeStatus", "yearFormats", "serialDigits", "active"]
+    },
+    "VerificationRequest": {
+      "title": "VerificationRequest",
+      "description": "Student identity verification submission separating format validation from identity approval.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "universityId": { "type": "string", "maxLength": 64 },
+        "faculty": { "type": "string", "maxLength": 140 },
+        "department": { "type": "string", "maxLength": 140 },
+        "studentCategory": { "type": "string", "enum": ["current_student", "graduate_alumni", "postgraduate", "former_student"] },
+        "admissionYear": { "type": "integer", "minimum": 1950, "maximum": 2199 },
+        "matricNumber": { "type": "string", "maxLength": 64 },
+        "formatValidationStatus": { "type": "string", "enum": ["matched_confirmed_rule", "matched_historical_rule", "historical_verification_required", "unconfirmed_department_code", "no_independent_code", "mismatch", "missing"] },
+        "status": { "type": "string", "enum": ["pending", "manual_review", "verified", "rejected", "source_unavailable", "expired"] }
+      },
+      "required": ["ownerId", "universityId", "faculty", "department", "matricNumber", "status"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable append-only administrator audit log recording directory edits, approvals, and reassignments.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "action": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "enum": ["department_rule", "faculty", "university", "verification_request", "directory_import"] },
+        "entityId": { "type": "string", "maxLength": 160 },
+        "universityId": { "type": "string", "maxLength": 64 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorEmail", "action", "entityType", "entityId", "universityId", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/supportRequests/{requestId}": { "schema": { "$ref": "SupportRequest" }, "description": "Owner/admin private support and deletion requests." },
+    "/universities/{universityId}": { "schema": { "$ref": "University" }, "description": "Public multi-university registry." },
+    "/universities/{universityId}/faculties/{facultyId}": { "schema": { "$ref": "FacultyDirectory" }, "description": "University-isolated faculty directory." },
+    "/universities/{universityId}/departments/{deptId}": { "schema": { "$ref": "DepartmentRule" }, "description": "University-isolated department and matriculation rule registry." },
+    "/auditLogs/{logId}": { "schema": { "$ref": "AdminAuditLog" }, "description": "Immutable admin-only audit log of directory and verification actions." },
+    "/identityIndex/{identityKey}": { "schema": { "$ref": "IdentityIndex" }, "description": "Duplicate matriculation prevention lock." },
+    "/users/{userId}": { "schema": { "$ref": "UserPrivateProfile" }, "description": "Owner/admin private PII profile." },
+    "/publicProfiles/{userId}": { "schema": { "$ref": "PublicProfile" }, "description": "Public non-PII student identity card." },
+    "/verificationRequests/{requestId}": { "schema": { "$ref": "VerificationRequest" }, "description": "Student verification review queue." },
+    "/stories/{storyId}": { "schema": { "$ref": "CampusStory" }, "description": "Campus stories strip." },
+    "/posts/{postId}": { "schema": { "$ref": "CampusPost" }, "description": "Social feed posts." },
+    "/posts/{postId}/comments/{commentId}": { "schema": { "$ref": "PostComment" }, "description": "Threaded post comments." },
+    "/academicResources/{resourceId}": { "schema": { "$ref": "AcademicResource" }, "description": "Academic hub materials." },
+    "/marketplace/{listingId}": { "schema": { "$ref": "MarketplaceListing" }, "description": "Marketplace & housing listings." },
+    "/events/{eventId}": { "schema": { "$ref": "CampusEventItem" }, "description": "Events, news, scholarships, and lost & found." },
+    "/follows/{followId}": { "schema": { "type": "object" }, "description": "Student follow edges." },
+    "/threads/{threadId}": { "schema": { "type": "object" }, "description": "Private chat thread metadata." },
+    "/threads/{threadId}/messages/{messageId}": { "schema": { "type": "object" }, "description": "Private chat thread messages." },
+    "/notifications/{notificationId}": { "schema": { "type": "object" }, "description": "User-scoped notifications." },
+    "/reports/{reportId}": { "schema": { "type": "object" }, "description": "Moderation, copyright, and fraud reports." },
+    "/customProviders/{providerId}": { "schema": { "$ref": "CustomProvider" }, "description": "Admin-registered custom provider adapters." }
+  }
+}

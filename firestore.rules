@@ -1,0 +1,774 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'facepoicampus@gmail.com' ||
+        request.auth.token.email == 'prosperirhebhude41@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidPost(data) {
+      return data.keys().hasAll([
+          'authorId', 'authorName', 'universityId', 'category', 'body',
+          'isOfficial', 'visibility', 'likesCount', 'commentsCount', 'repostsCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'authorId', 'authorName', 'authorHandle', 'authorFaculty', 'authorVerified',
+          'universityId', 'category', 'body', 'hashtags', 'mediaDataUrl', 'mediaType',
+          'mediaChecksum', 'isOfficial', 'visibility', 'likedBy', 'repostedBy',
+          'bookmarkedBy', 'likesCount', 'commentsCount', 'repostsCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.authorId is string && data.authorId.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
+        && (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 48))
+        && (!('authorFaculty' in data) || (data.authorFaculty is string && data.authorFaculty.size() <= 120))
+        && (!('authorVerified' in data) || data.authorVerified is bool)
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.category in ['campus', 'academic', 'announcement', 'journalism', 'discussion']
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 3000
+        && (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 10 && (data.hashtags.size() == 0 || data.hashtags[0] is string)))
+        && (!('mediaDataUrl' in data) || (data.mediaDataUrl is string && data.mediaDataUrl.size() <= 450000))
+        && (!('mediaType' in data) || data.mediaType in ['image', 'video', 'audio', 'document'])
+        && (!('mediaChecksum' in data) || (data.mediaChecksum is string && data.mediaChecksum.size() <= 128))
+        && (!('likedBy' in data) || (data.likedBy is list && data.likedBy.size() <= 500))
+        && (!('repostedBy' in data) || (data.repostedBy is list && data.repostedBy.size() <= 500))
+        && (!('bookmarkedBy' in data) || (data.bookmarkedBy is list && data.bookmarkedBy.size() <= 500))
+        && data.isOfficial is bool
+        && data.visibility in ['public', 'campus_only']
+        && data.likesCount is int && data.likesCount >= 0
+        && data.commentsCount is int && data.commentsCount >= 0
+        && data.repostsCount is int && data.repostsCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'universityShortName', 'body', 'verified', 'createdAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'universityShortName', 'body', 'verified', 'createdAt'])
+        && data.authorId is string && data.authorId.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
+        && (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 48))
+        && data.universityShortName is string && data.universityShortName.size() >= 1 && data.universityShortName.size() <= 24
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
+        && data.verified is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStory(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'universityId', 'caption', 'accentTheme', 'createdAt', 'expiresAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'universityId', 'caption', 'mediaDataUrl', 'accentTheme', 'createdAt', 'expiresAt'])
+        && data.authorId is string && data.authorId.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
+        && (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 48))
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 280
+        && (!('mediaDataUrl' in data) || (data.mediaDataUrl is string && data.mediaDataUrl.size() <= 450000))
+        && data.accentTheme in ['navy', 'blue', 'cyan', 'violet']
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp;
+    }
+
+    function isValidAcademicResource(data) {
+      return data.keys().hasAll([
+          'contributorId', 'contributorName', 'universityId', 'faculty', 'department',
+          'courseCode', 'title', 'resourceType', 'level', 'verified', 'downloads', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'contributorId', 'contributorName', 'universityId', 'faculty', 'department',
+          'courseCode', 'title', 'description', 'resourceType', 'level', 'resourceUrl',
+          'fileName', 'fileSizeBytes', 'fileChecksum', 'verified', 'downloads', 'createdAt'
+        ])
+        && data.contributorId is string && data.contributorId.size() <= 128
+        && data.contributorName is string && data.contributorName.size() >= 1 && data.contributorName.size() <= 120
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.faculty is string && data.faculty.size() >= 2 && data.faculty.size() <= 140
+        && data.department is string && data.department.size() >= 2 && data.department.size() <= 140
+        && data.courseCode is string && data.courseCode.size() >= 2 && data.courseCode.size() <= 24
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 180
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1200))
+        && (!('resourceUrl' in data) || (data.resourceUrl is string && data.resourceUrl.size() <= 500))
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 160))
+        && (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0))
+        && (!('fileChecksum' in data) || (data.fileChecksum is string && data.fileChecksum.size() <= 128))
+        && data.resourceType in ['lecture_note', 'past_question', 'study_guide', 'timetable', 'exam_notice']
+        && data.level is string && data.level.size() >= 2 && data.level.size() <= 24
+        && data.verified is bool
+        && data.downloads is int && data.downloads >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidListing(data) {
+      return data.keys().hasAll([
+          'sellerId', 'sellerName', 'universityId', 'listingType', 'title',
+          'description', 'priceNgn', 'location', 'status', 'verifiedListing',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sellerId', 'sellerName', 'sellerVerified', 'universityId', 'listingType', 'title',
+          'description', 'priceNgn', 'priceUnit', 'location', 'facilities', 'imageDataUrl',
+          'status', 'verifiedListing', 'createdAt', 'updatedAt'
+        ])
+        && data.sellerId is string && data.sellerId.size() <= 128
+        && data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 120
+        && (!('sellerVerified' in data) || data.sellerVerified is bool)
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.listingType in ['product', 'service', 'accommodation', 'roommate']
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 140
+        && data.description is string && data.description.size() >= 3 && data.description.size() <= 1500
+        && data.priceNgn is int && data.priceNgn >= 0 && data.priceNgn <= 500000000
+        && (!('priceUnit' in data) || (data.priceUnit is string && data.priceUnit.size() <= 30))
+        && data.location is string && data.location.size() >= 2 && data.location.size() <= 120
+        && (!('facilities' in data) || (data.facilities is list && data.facilities.size() <= 12 && (data.facilities.size() == 0 || data.facilities[0] is string)))
+        && (!('imageDataUrl' in data) || (data.imageDataUrl is string && data.imageDataUrl.size() <= 450000))
+        && data.status in ['active', 'reserved', 'sold', 'flagged']
+        && data.verifiedListing is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvent(data) {
+      return data.keys().hasAll([
+          'authorId', 'organizer', 'universityId', 'kind', 'title', 'summary',
+          'dateLabel', 'venue', 'isOfficialAnnouncement', 'attendeeIds', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'authorId', 'organizer', 'universityId', 'kind', 'title', 'summary',
+          'dateLabel', 'venue', 'externalUrl', 'deadlineLabel',
+          'isOfficialAnnouncement', 'attendeeIds', 'createdAt'
+        ])
+        && data.authorId is string && data.authorId.size() <= 128
+        && data.organizer is string && data.organizer.size() >= 2 && data.organizer.size() <= 120
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.kind in ['event', 'news', 'scholarship', 'internship', 'job', 'lost_found']
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
+        && data.summary is string && data.summary.size() >= 5 && data.summary.size() <= 1500
+        && data.dateLabel is string && data.dateLabel.size() >= 2 && data.dateLabel.size() <= 80
+        && data.venue is string && data.venue.size() >= 2 && data.venue.size() <= 120
+        && (!('externalUrl' in data) || (data.externalUrl is string && data.externalUrl.size() <= 400))
+        && (!('deadlineLabel' in data) || (data.deadlineLabel is string && data.deadlineLabel.size() <= 80))
+        && data.isOfficialAnnouncement is bool
+        && data.attendeeIds is list && data.attendeeIds.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserPrivate(data) {
+      return data.keys().hasAll([
+          'ownerId', 'fullName', 'email', 'universityId',
+          'verificationStatus', 'role', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'fullName', 'email', 'universityId', 'faculty',
+          'department', 'level', 'studentCategory', 'admissionYear', 'matricNumber', 'identityKey', 'verificationStatus',
+          'role', 'bio', 'avatarDataUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && (!('faculty' in data) || (data.faculty is string && data.faculty.size() <= 140))
+        && (!('department' in data) || (data.department is string && data.department.size() <= 140))
+        && (!('level' in data) || (data.level is string && data.level.size() <= 24))
+        && (!('studentCategory' in data) || data.studentCategory in ['current_student', 'graduate_alumni', 'postgraduate', 'former_student'])
+        && (!('admissionYear' in data) || (data.admissionYear is int && data.admissionYear >= 1950 && data.admissionYear <= 2199))
+        && (!('matricNumber' in data) || (data.matricNumber is string && data.matricNumber.size() <= 64))
+        && (!('identityKey' in data) || (data.identityKey is string && data.identityKey.size() <= 160))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 400))
+        && (!('avatarDataUrl' in data) || (data.avatarDataUrl is string && data.avatarDataUrl.size() <= 250000))
+        && data.verificationStatus in ['unverified', 'pending', 'manual_review', 'verified', 'rejected', 'source_unavailable', 'expired']
+        && data.role in ['student', 'moderator', 'university_admin', 'platform_owner']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'displayName', 'handle', 'universityId', 'verificationStatus', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'handle', 'universityId', 'universityShortName',
+          'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'verificationStatus', 'bio', 'avatarDataUrl', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120
+        && data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 48
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && (!('universityShortName' in data) || (data.universityShortName is string && data.universityShortName.size() <= 24))
+        && (!('faculty' in data) || (data.faculty is string && data.faculty.size() <= 140))
+        && (!('department' in data) || (data.department is string && data.department.size() <= 140))
+        && (!('level' in data) || (data.level is string && data.level.size() <= 24))
+        && (!('studentCategory' in data) || data.studentCategory in ['current_student', 'graduate_alumni', 'postgraduate', 'former_student'])
+        && (!('admissionYear' in data) || (data.admissionYear is int && data.admissionYear >= 1950 && data.admissionYear <= 2199))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 400))
+        && (!('avatarDataUrl' in data) || (data.avatarDataUrl is string && data.avatarDataUrl.size() <= 250000))
+        && data.verificationStatus in ['unverified', 'pending', 'manual_review', 'verified', 'rejected', 'source_unavailable', 'expired']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVerificationRequest(data) {
+      return data.keys().hasAll([
+          'ownerId', 'fullName', 'email', 'universityId', 'country',
+          'faculty', 'department', 'level', 'matricNumber', 'identityKey',
+          'evidenceMethod', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'fullName', 'email', 'universityId', 'country',
+          'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'matricNumber', 'identityKey',
+          'evidenceMethod', 'institutionalEmail', 'aiAdvisoryNote',
+          'formatValidationStatus', 'matchedRuleLabel',
+          'status', 'reviewNote', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.country is string && data.country.size() >= 2 && data.country.size() <= 80
+        && data.faculty is string && data.faculty.size() >= 2 && data.faculty.size() <= 140
+        && data.department is string && data.department.size() >= 2 && data.department.size() <= 140
+        && data.level is string && data.level.size() >= 2 && data.level.size() <= 24
+        && (!('studentCategory' in data) || data.studentCategory in ['current_student', 'graduate_alumni', 'postgraduate', 'former_student'])
+        && (!('admissionYear' in data) || (data.admissionYear is int && data.admissionYear >= 1950 && data.admissionYear <= 2199))
+        && data.matricNumber is string && data.matricNumber.size() >= 3 && data.matricNumber.size() <= 64
+        && data.identityKey is string && data.identityKey.size() >= 4 && data.identityKey.size() <= 160
+        && data.evidenceMethod in ['institutional_email', 'student_id_document', 'manual_review', 'authorized_api']
+        && (!('institutionalEmail' in data) || (data.institutionalEmail is string && data.institutionalEmail.size() <= 160))
+        && (!('aiAdvisoryNote' in data) || (data.aiAdvisoryNote is string && data.aiAdvisoryNote.size() <= 700))
+        && (!('formatValidationStatus' in data) || data.formatValidationStatus in ['matched_confirmed_rule', 'matched_historical_rule', 'historical_verification_required', 'unconfirmed_department_code', 'no_independent_code', 'mismatch', 'missing'])
+        && (!('matchedRuleLabel' in data) || (data.matchedRuleLabel is string && data.matchedRuleLabel.size() <= 180))
+        && (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 400))
+        && data.status in ['pending', 'manual_review', 'verified', 'rejected', 'source_unavailable', 'expired']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUniversity(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'shortName', 'country', 'matricPattern',
+          'matricExample', 'verificationMode', 'partnershipStatus', 'active'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'shortName', 'country', 'region', 'city', 'domain',
+          'matricPattern', 'matricExample', 'verificationMode', 'partnershipStatus',
+          'active', 'faculties', 'sourceNote', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() <= 64 && data.id.matches('^[a-z0-9\\-]+$')
+        && data.name is string && data.name.size() >= 3 && data.name.size() <= 160
+        && data.shortName is string && data.shortName.size() >= 2 && data.shortName.size() <= 24
+        && data.country is string && data.country.size() >= 2 && data.country.size() <= 80
+        && (!('region' in data) || (data.region is string && data.region.size() <= 80))
+        && (!('city' in data) || (data.city is string && data.city.size() <= 80))
+        && (!('domain' in data) || (data.domain is string && data.domain.size() <= 120))
+        && (!('sourceNote' in data) || (data.sourceNote is string && data.sourceNote.size() <= 300))
+        && (!('updatedAt' in data) || data.updatedAt is timestamp)
+        && (!('faculties' in data) || (data.faculties is list && data.faculties.size() <= 60))
+        && data.matricPattern is string && data.matricPattern.size() >= 2 && data.matricPattern.size() <= 200
+        && data.matricExample is string && data.matricExample.size() >= 2 && data.matricExample.size() <= 60
+        && data.verificationMode in ['manual_review', 'institutional_email', 'authorized_api', 'portal_check']
+        && data.partnershipStatus in ['independent_community', 'pending_authorization', 'authorized_partner']
+        && data.active is bool;
+    }
+
+    function isValidDepartmentRule(data) {
+      return data.keys().hasAll([
+          'id', 'universityId', 'facultyName', 'facultyPrefix', 'departmentName',
+          'deptCode', 'codeStatus', 'yearFormats', 'serialDigits', 'active'
+        ])
+        && data.keys().hasOnly([
+          'id', 'universityId', 'facultyName', 'facultyPrefix', 'departmentName',
+          'deptCode', 'codeStatus', 'hasIndependentCode', 'applicableYears', 'pattern', 'example',
+          'historicalPatterns', 'yearFormats', 'serialDigits', 'sourceNote',
+          'verificationSourceUrl', 'verifiedAt', 'verifiedBy', 'active', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 2 && data.id.size() <= 140 && data.id.matches('^[a-z0-9_\\-]+$')
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.facultyName is string && data.facultyName.size() >= 2 && data.facultyName.size() <= 140
+        && data.facultyPrefix is string && data.facultyPrefix.size() <= 24
+        && data.departmentName is string && data.departmentName.size() >= 2 && data.departmentName.size() <= 140
+        && data.deptCode is string && data.deptCode.size() <= 24
+        && data.codeStatus in ['confirmed', 'documented_historical', 'alternative_historical', 'unconfirmed', 'historical_only', 'no_independent_code']
+        && (!('hasIndependentCode' in data) || data.hasIndependentCode is bool)
+        && (!('applicableYears' in data) || (data.applicableYears is string && data.applicableYears.size() <= 80))
+        && data.yearFormats in ['2_digit', '4_digit', 'both']
+        && data.serialDigits is int && data.serialDigits >= 0 && data.serialDigits <= 12
+        && data.active is bool
+        && (!('pattern' in data) || (data.pattern is string && data.pattern.size() <= 220))
+        && (!('example' in data) || (data.example is string && data.example.size() <= 80))
+        && (!('sourceNote' in data) || (data.sourceNote is string && data.sourceNote.size() <= 400))
+        && (!('verificationSourceUrl' in data) || (data.verificationSourceUrl is string && data.verificationSourceUrl.size() <= 300))
+        && (!('verifiedAt' in data) || (data.verifiedAt is string && data.verifiedAt.size() <= 40))
+        && (!('verifiedBy' in data) || (data.verifiedBy is string && data.verifiedBy.size() <= 160))
+        && (!('historicalPatterns' in data) || (data.historicalPatterns is list && data.historicalPatterns.size() <= 12))
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidFacultyDirectory(data) {
+      return data.keys().hasAll([
+          'id', 'universityId', 'name', 'officialPrefix', 'prefixStatus', 'active'
+        ])
+        && data.keys().hasOnly([
+          'id', 'universityId', 'name', 'officialPrefix', 'prefixStatus',
+          'sourceNote', 'verificationSourceUrl', 'verifiedAt', 'verifiedBy',
+          'active', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 2 && data.id.size() <= 140 && data.id.matches('^[a-z0-9_\\-]+$')
+        && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && data.officialPrefix is string && data.officialPrefix.size() <= 24
+        && data.prefixStatus in ['confirmed', 'documented_historical', 'unconfirmed']
+        && (!('sourceNote' in data) || (data.sourceNote is string && data.sourceNote.size() <= 400))
+        && (!('verificationSourceUrl' in data) || (data.verificationSourceUrl is string && data.verificationSourceUrl.size() <= 300))
+        && (!('verifiedAt' in data) || (data.verifiedAt is string && data.verifiedAt.size() <= 40))
+        && (!('verifiedBy' in data) || (data.verifiedBy is string && data.verifiedBy.size() <= 160))
+        && data.active is bool
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'actorUid', 'actorEmail', 'action', 'entityType', 'entityId',
+          'universityId', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'action', 'entityType', 'entityId',
+          'universityId', 'summary', 'beforeSummary', 'afterSummary', 'createdAt'
+        ])
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.entityType in ['department_rule', 'faculty', 'university', 'verification_request', 'directory_import']
+        && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 160
+        && data.universityId is string && data.universityId.size() >= 1 && data.universityId.size() <= 64
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 400
+        && (!('beforeSummary' in data) || (data.beforeSummary is string && data.beforeSummary.size() <= 300))
+        && (!('afterSummary' in data) || (data.afterSummary is string && data.afterSummary.size() <= 300))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['senderId', 'senderName', 'body', 'createdAt'])
+        && data.keys().hasOnly(['senderId', 'senderName', 'body', 'mediaDataUrl', 'mediaType', 'createdAt'])
+        && data.senderId is string && data.senderId.size() <= 128
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1500
+        && (!('mediaDataUrl' in data) || (data.mediaDataUrl is string && data.mediaDataUrl.size() <= 450000))
+        && (!('mediaType' in data) || data.mediaType in ['image', 'audio', 'document'])
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['recipientId', 'title', 'body', 'channel', 'deliveryStatus', 'read', 'createdAt'])
+        && data.keys().hasOnly(['recipientId', 'title', 'body', 'channel', 'deliveryStatus', 'read', 'createdAt'])
+        && data.recipientId is string && data.recipientId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 400
+        && data.channel in ['in_app', 'push', 'email', 'sms']
+        && data.deliveryStatus in ['queued', 'delivered', 'failed', 'not_configured']
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll(['reporterId', 'targetType', 'targetId', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['reporterId', 'targetType', 'targetId', 'targetTitle', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && data.reporterId is string && data.reporterId.size() <= 128
+        && data.targetType in ['post', 'listing', 'academic_resource', 'user', 'message']
+        && data.targetId is string && data.targetId.size() <= 128
+        && (!('targetTitle' in data) || (data.targetTitle is string && data.targetTitle.size() <= 200))
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 500
+        && data.status in ['open', 'reviewing', 'resolved', 'dismissed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Admin registry
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow write: if false;
+    }
+
+    // Duplicate student identity index (prevents duplicate matriculation registrations)
+    match /identityIndex/{identityKey} {
+      allow get: if isValidId(identityKey) && isSignedIn();
+      allow create: if isVerifiedEmail() && isValidId(identityKey)
+        && incoming().keys().hasAll(['ownerId', 'universityId', 'createdAt'])
+        && incoming().keys().hasOnly(['ownerId', 'universityId', 'createdAt'])
+        && incoming().ownerId == request.auth.uid
+        && incoming().universityId is string && incoming().universityId.size() <= 64
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Public multi-university registry & central department matriculation rule directory
+    match /universities/{universityId} {
+      allow get: if isValidId(universityId);
+      allow list: if resource.data.active == true || isAdmin();
+      allow create: if isAdmin() && isValidId(universityId) && isValidUniversity(incoming());
+      allow update: if isAdmin() && isValidId(universityId) && isValidUniversity(incoming());
+      allow delete: if false;
+
+      match /faculties/{facultyId} {
+        allow get: if isValidId(universityId) && isValidId(facultyId);
+        allow list: if isValidId(universityId);
+        allow create: if isAdmin() && isValidId(universityId) && isValidId(facultyId)
+          && isValidFacultyDirectory(incoming())
+          && incoming().universityId == universityId;
+        allow update: if isAdmin() && isValidId(universityId) && isValidId(facultyId)
+          && isValidFacultyDirectory(incoming())
+          && incoming().universityId == universityId;
+        allow delete: if isAdmin() && isValidId(universityId) && isValidId(facultyId);
+      }
+
+      match /departments/{deptId} {
+        allow get: if isValidId(universityId) && isValidId(deptId);
+        allow list: if isValidId(universityId);
+        allow create: if isAdmin() && isValidId(universityId) && isValidId(deptId)
+          && isValidDepartmentRule(incoming())
+          && incoming().universityId == universityId;
+        allow update: if isAdmin() && isValidId(universityId) && isValidId(deptId)
+          && isValidDepartmentRule(incoming())
+          && incoming().universityId == universityId;
+        allow delete: if isAdmin() && isValidId(universityId) && isValidId(deptId);
+      }
+    }
+
+    // Immutable admin-only audit logs
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Split PII private user profiles
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedEmail() && isValidId(userId) && isOwner(userId)
+        && isValidUserPrivate(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().role == 'student'
+        && incoming().verificationStatus in ['unverified', 'pending', 'manual_review', 'source_unavailable']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(userId) && isValidUserPrivate(incoming()) && (
+        (isAdmin() && incoming().updatedAt == request.time && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt) ||
+        (isOwner(userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().role == existing().role
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'universityId', 'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'matricNumber', 'identityKey', 'verificationStatus', 'bio', 'avatarDataUrl', 'updatedAt'])
+          && (incoming().verificationStatus == existing().verificationStatus || incoming().verificationStatus in ['pending', 'manual_review', 'source_unavailable']))
+      );
+      allow delete: if false;
+    }
+
+    // Public non-PII campus profile directory
+    match /publicProfiles/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if resource.data.universityId is string;
+      allow create: if isVerifiedEmail() && isValidId(userId) && isOwner(userId)
+        && isValidPublicProfile(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().verificationStatus in ['unverified', 'pending', 'manual_review', 'source_unavailable']
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(userId) && isValidPublicProfile(incoming()) && (
+        (isAdmin() && incoming().ownerId == existing().ownerId && incoming().updatedAt == request.time) ||
+        (isOwner(userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'universityId', 'universityShortName', 'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'verificationStatus', 'bio', 'avatarDataUrl', 'updatedAt'])
+          && (incoming().verificationStatus == existing().verificationStatus || incoming().verificationStatus in ['pending', 'manual_review', 'source_unavailable']))
+      );
+      allow delete: if false;
+    }
+
+    // Verification request queue (owner or admin only)
+    match /verificationRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (isOwner(resource.data.ownerId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedEmail() && isValidId(requestId)
+        && isValidVerificationRequest(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().status in ['pending', 'manual_review', 'source_unavailable']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(requestId)
+        && isValidVerificationRequest(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewNote', 'faculty', 'department', 'formatValidationStatus', 'matchedRuleLabel', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Posts + threaded comments subcollection
+    match /posts/{postId} {
+      allow get: if isValidId(postId) && (resource.data.visibility == 'public' || isSignedIn());
+      allow list: if resource.data.visibility == 'public' || isSignedIn();
+      allow create: if isVerifiedEmail() && isValidId(postId)
+        && isValidPost(incoming())
+        && incoming().authorId == request.auth.uid
+        && (incoming().isOfficial == false || isAdmin())
+        && incoming().likesCount == 0
+        && incoming().commentsCount == 0
+        && incoming().repostsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(postId) && isValidPost(incoming()) && (
+        (isAdmin() && incoming().authorId == existing().authorId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time) ||
+        (isOwner(existing().authorId)
+          && incoming().authorId == existing().authorId
+          && incoming().createdAt == existing().createdAt
+          && incoming().isOfficial == existing().isOfficial
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['body', 'hashtags', 'visibility', 'updatedAt'])) ||
+        (incoming().authorId == existing().authorId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['likedBy', 'repostedBy', 'bookmarkedBy', 'likesCount', 'commentsCount', 'repostsCount', 'updatedAt']))
+      );
+      allow delete: if isValidId(postId) && (isOwner(existing().authorId) || isAdmin());
+
+      match /comments/{commentId} {
+        allow get: if isValidId(postId) && isValidId(commentId);
+        allow list: if isValidId(postId);
+        allow create: if isVerifiedEmail() && isValidId(postId) && isValidId(commentId)
+          && isValidComment(incoming())
+          && incoming().authorId == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow delete: if isValidId(postId) && isValidId(commentId) && (isOwner(existing().authorId) || isAdmin());
+      }
+    }
+
+    // Stories (24h campus moments)
+    match /stories/{storyId} {
+      allow get: if isValidId(storyId);
+      allow list: if resource.data.universityId is string;
+      allow create: if isVerifiedEmail() && isValidId(storyId)
+        && isValidStory(incoming())
+        && incoming().authorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(storyId) && (isOwner(existing().authorId) || isAdmin());
+    }
+
+    // Academic Hub resources
+    match /academicResources/{resourceId} {
+      allow get: if isValidId(resourceId);
+      allow list: if resource.data.universityId is string;
+      allow create: if isVerifiedEmail() && isValidId(resourceId)
+        && isValidAcademicResource(incoming())
+        && incoming().contributorId == request.auth.uid
+        && incoming().verified == false
+        && incoming().downloads == 0
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(resourceId) && isValidAcademicResource(incoming()) && (
+        isAdmin() ||
+        (incoming().contributorId == existing().contributorId && incoming().diff(existing()).affectedKeys().hasOnly(['downloads']))
+      );
+      allow delete: if isValidId(resourceId) && (isOwner(existing().contributorId) || isAdmin());
+    }
+
+    // Marketplace & Accommodation
+    match /marketplace/{listingId} {
+      allow get: if isValidId(listingId);
+      allow list: if resource.data.status in ['active', 'reserved', 'sold'] || isAdmin();
+      allow create: if isVerifiedEmail() && isValidId(listingId)
+        && isValidListing(incoming())
+        && incoming().sellerId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().verifiedListing == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(listingId) && isValidListing(incoming()) && (
+        (isAdmin() && incoming().sellerId == existing().sellerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time) ||
+        (isOwner(existing().sellerId)
+          && incoming().sellerId == existing().sellerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().verifiedListing == existing().verifiedListing
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'priceNgn', 'priceUnit', 'location', 'facilities', 'status', 'updatedAt']))
+      );
+      allow delete: if isValidId(listingId) && (isOwner(existing().sellerId) || isAdmin());
+    }
+
+    // Events, News, Scholarships & Lost & Found
+    match /events/{eventId} {
+      allow get: if isValidId(eventId);
+      allow list: if resource.data.universityId is string;
+      allow create: if isVerifiedEmail() && isValidId(eventId)
+        && isValidEvent(incoming())
+        && incoming().authorId == request.auth.uid
+        && (incoming().isOfficialAnnouncement == false || isAdmin())
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(eventId) && isValidEvent(incoming()) && (
+        isAdmin() ||
+        (incoming().authorId == existing().authorId && incoming().diff(existing()).affectedKeys().hasOnly(['attendeeIds']))
+      );
+      allow delete: if isValidId(eventId) && (isOwner(existing().authorId) || isAdmin());
+    }
+
+    // Follow graph
+    match /follows/{followId} {
+      allow get: if isValidId(followId) && isSignedIn();
+      allow list: if isSignedIn() && (resource.data.followerId == request.auth.uid || resource.data.targetUserId == request.auth.uid);
+      allow create: if isVerifiedEmail() && isValidId(followId)
+        && incoming().keys().hasAll(['followerId', 'targetUserId', 'createdAt'])
+        && incoming().keys().hasOnly(['followerId', 'targetUserId', 'createdAt'])
+        && incoming().followerId == request.auth.uid
+        && incoming().targetUserId is string && incoming().targetUserId.size() <= 128
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(followId) && isOwner(existing().followerId);
+    }
+
+    // Private chat threads & messages
+    match /threads/{threadId} {
+      allow get: if isValidId(threadId) && isSignedIn() && request.auth.uid in resource.data.participantIds;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.participantIds;
+      allow create: if isVerifiedEmail() && isValidId(threadId)
+        && incoming().keys().hasAll(['participantIds', 'title', 'universityId', 'isGroup', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['participantIds', 'title', 'subtitle', 'universityId', 'isGroup', 'lastMessage', 'createdAt', 'updatedAt'])
+        && incoming().participantIds is list && incoming().participantIds.size() >= 1 && incoming().participantIds.size() <= 50
+        && request.auth.uid in incoming().participantIds
+        && incoming().title is string && incoming().title.size() <= 120
+        && (!('subtitle' in incoming()) || (incoming().subtitle is string && incoming().subtitle.size() <= 160))
+        && (!('lastMessage' in incoming()) || (incoming().lastMessage is string && incoming().lastMessage.size() <= 300))
+        && incoming().universityId is string && incoming().universityId.size() <= 64
+        && incoming().isGroup is bool
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(threadId)
+        && request.auth.uid in existing().participantIds
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(threadId) && isValidId(messageId) && isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/threads/$(threadId)).data.participantIds;
+        allow list: if isValidId(threadId) && isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/threads/$(threadId)).data.participantIds;
+        allow create: if isVerifiedEmail() && isValidId(threadId) && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/threads/$(threadId)).data.participantIds
+          && isValidMessage(incoming())
+          && incoming().senderId == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // Notifications
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (isOwner(resource.data.recipientId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.recipientId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedEmail() && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && (incoming().recipientId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(notificationId) && isValidNotification(incoming())
+        && isOwner(existing().recipientId)
+        && incoming().recipientId == existing().recipientId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if false;
+    }
+
+    // Reports & moderation
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isSignedIn() && (isOwner(resource.data.reporterId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.reporterId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedEmail() && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterId == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterId == existing().reporterId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Founder-managed custom provider registry additions
+    match /customProviders/{providerId} {
+      allow get: if isValidId(providerId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(providerId)
+        && incoming().keys().hasAll(['id', 'name', 'category', 'freeTierEligible', 'docsUrl', 'resetSchedule', 'createdAt'])
+        && incoming().id is string && incoming().id.size() <= 80
+        && incoming().name is string && incoming().name.size() <= 140
+        && incoming().category is string && incoming().category.size() <= 40
+        && incoming().freeTierEligible is bool
+        && incoming().docsUrl is string && incoming().docsUrl.size() <= 300;
+      allow delete: if isAdmin() && isValidId(providerId);
+    }
+
+    // Support & account deletion requests (PII isolated to owner or admin)
+    match /supportRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (isOwner(resource.data.ownerId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedEmail() && isValidId(requestId)
+        && incoming().keys().hasAll(['ownerId', 'contactEmail', 'topic', 'subject', 'message', 'status', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'contactEmail', 'topic', 'subject', 'message', 'status', 'createdAt', 'updatedAt'])
+        && incoming().ownerId == request.auth.uid
+        && incoming().contactEmail is string && incoming().contactEmail.size() >= 3 && incoming().contactEmail.size() <= 160
+        && incoming().topic in ['account', 'verification', 'technical', 'report', 'deletion', 'other']
+        && incoming().subject is string && incoming().subject.size() >= 3 && incoming().subject.size() <= 160
+        && incoming().message is string && incoming().message.size() >= 5 && incoming().message.size() <= 2000
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(requestId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && incoming().status in ['open', 'reviewing', 'resolved'];
+      allow delete: if false;
+    }
+
+    // Connectivity probe
+    match /test/connection {
+      allow get: if true;
+      allow write: if false;
+    }
+  }
+}

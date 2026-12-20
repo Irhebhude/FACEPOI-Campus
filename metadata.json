@@ -1,0 +1,6 @@
+{
+  "name": "FACEPOI CAMPUS",
+  "description": "One Platform. Every Campus. Multi-university student social network, universal matriculation verification, academic hub, marketplace, accommodation, messaging, AI assistant, and multi-provider resource rotation platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
