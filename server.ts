@@ -1,4 +1,6 @@
 import express from 'express';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
@@ -12,10 +14,30 @@ import {
 } from './server/providerEngine.ts';
 import { executeWithFailover, runBackgroundRecoveryCycle } from './server/failoverOrchestrator.ts';
 import { runProductionStressSuite } from './server/stressTestRunner.ts';
-import { PROVIDER_ADAPTERS, getGeminiClientFromEnv } from './server/providerAdapters.ts';
+import { PROVIDER_ADAPTERS, executeGeminiStreamingAi, getGeminiClientFromEnv } from './server/providerAdapters.ts';
 import { ServerCredentialVault } from './server/credentialVault.ts';
 import { CORE_RUNTIME_IDS, PUBLIC_KEYLESS_IDS, verifyProviderLive } from './server/liveVerifier.ts';
-import { verifyFirebaseAdminBearer } from './server/adminAuth.ts';
+import { verifyFirebaseAdminBearer, verifyFirebaseUserBearer } from './server/adminAuth.ts';
+import { ServerStudentStore } from './server/studentStore.ts';
+import { ServerNotificationEngine } from './server/notificationEngine.ts';
+import { PartitionedLocalObjectStore } from './server/distributedStorage.ts';
+import { PartitionedDatabaseCluster } from './server/partitionedDb.ts';
+import { RealtimeGateway } from './server/realtimeGateway.ts';
+import { ApiGatewayEngine } from './server/apiGateway.ts';
+import { ProgressiveLoadTestManager } from './server/loadTestEngine.ts';
+import { buildCapacityOverview, generateFinalCapacityReport } from './server/capacityEngine.ts';
+import { ServerSocialStore } from './server/socialStore.ts';
+import { SelfHealingEngine } from './server/selfHealingEngine.ts';
+import { PresenceManager } from './server/presenceManager.ts';
+import { createPresenceBusFromEnv } from './server/distributedPresenceBus.ts';
+import { VerifiedRecordsRegistry } from './server/verifiedRecordsRegistry.ts';
+import {
+  FOUNDER_OWNER_ROLE,
+  hasProtectedRoleTampering,
+  isVerifiedFounderToken,
+  sanitizeProfileForViewer,
+  stripProtectedProfilePatchFields,
+} from './server/founderIdentity.ts';
 import type { ProviderCategoryId, ProviderEntry } from './src/lib/types.ts';
 
 dotenv.config();
@@ -26,10 +48,121 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+function loadFirestoreDatabaseId(): string {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { firestoreDatabaseId?: string };
+      if (parsed.firestoreDatabaseId) return parsed.firestoreDatabaseId;
+    }
+  } catch {
+    // ignore
+  }
+  return 'ai-studio-f2539513-5e33-43c8-a955-7f6061646dc8';
+}
+
+const FIRESTORE_DATABASE_ID = loadFirestoreDatabaseId();
+
 const vault = new ServerCredentialVault();
 const engine = new ServerProviderEngine(vault.getEffectiveEnv(process.env), {
   stateFilePath: path.resolve(__dirname, '.facepoi-data/provider-state.json'),
 });
+const studentStore = new ServerStudentStore(
+  path.resolve(__dirname, '.facepoi-data/server-student-store.json')
+);
+const notificationEngine = new ServerNotificationEngine(
+  path.resolve(__dirname, '.facepoi-data')
+);
+const objectStore = new PartitionedLocalObjectStore(
+  path.resolve(__dirname, '.facepoi-data/object-storage')
+);
+const partitionedDb = new PartitionedDatabaseCluster({
+  baseDir: path.resolve(__dirname, '.facepoi-data'),
+  shardCount: 4,
+  readReplicasPerShard: 2,
+});
+const presenceBus = createPresenceBusFromEnv(vault.getEffectiveEnv(process.env));
+const presenceManager = new PresenceManager({
+  filePath: path.resolve(__dirname, '.facepoi-data/presence-state.json'),
+  bus: presenceBus,
+  heartbeatTtlMs: 45_000,
+  pruneIntervalMs: 10_000,
+});
+const realtimeGateway = new RealtimeGateway(presenceManager);
+const verifiedRecordsRegistry = new VerifiedRecordsRegistry(
+  path.resolve(__dirname, '.facepoi-data/authorized-university-records.json'),
+  path.resolve(__dirname, '.facepoi-data/verification-audit-logs.json')
+);
+const apiGateway = new ApiGatewayEngine();
+const loadTestManager = new ProgressiveLoadTestManager(
+  path.resolve(__dirname, '.facepoi-data')
+);
+const socialStore = new ServerSocialStore(
+  path.resolve(__dirname, '.facepoi-data/social-store.json')
+);
+const selfHealingEngine = new SelfHealingEngine(
+  path.resolve(__dirname, '.facepoi-data')
+);
+
+// Audit and reconcile student store and notifications on startup to eliminate any inaccurate verified statuses or contradictory notifications
+function runStartupVerificationAudit(): void {
+  const auditRes = studentStore.auditAndReconcileVerificationStatuses(
+    (profile) => {
+      const m = verifiedRecordsRegistry.matchStudentRecord({
+        universityId: profile.universityId,
+        matricNumber: profile.matricNumber || '',
+        fullName: profile.fullName,
+        faculty: profile.faculty,
+        department: profile.department,
+        admissionYear: profile.admissionYear,
+      });
+      return m.matched;
+    },
+    (idOrUid) => {
+      const logs = verifiedRecordsRegistry.listAuditLogs(500);
+      return logs.some(
+        (l) => l.action === 'manual_approved' && (l.targetId === idOrUid || l.summary.includes(idOrUid))
+      );
+    }
+  );
+
+  const fixedNotifs = notificationEngine.auditAndReconcileNotifications(
+    (n) =>
+      n.title === 'Student Identity Verified Automatically' &&
+      (n.body.includes('No live official university API') || n.body.includes('not connected') || n.body.includes('authorized roster')),
+    (n) => ({
+      ...n,
+      title: 'Matriculation Format Validated',
+      body: 'Your matriculation number format and department details have been validated by FACEPOI Campus AI. Identity verification is awaiting official institutional evidence or administrator confirmation.',
+    })
+  );
+
+  if (auditRes.reconciledCount > 0) {
+    for (const uid of auditRes.reconciledOwnerIds) {
+      verifiedRecordsRegistry.recordAuditLog({
+        action: 'status_correction',
+        actor: 'system:startup_audit_reconciliation',
+        universityId: 'global',
+        targetId: uid,
+        summary: `Reconciled verification status for account ${uid}: Corrected to manual_review awaiting authoritative institutional evidence.`,
+      });
+
+      notificationEngine.dispatchNotification({
+        recipientId: uid,
+        eventType: 'ai_verification_result',
+        category: 'verification',
+        title: 'Verification Status Audited',
+        body: 'Your account verification status has been audited: Matriculation format is validated. Academic student identity is awaiting official institutional roster confirmation or administrator review.',
+        senderName: 'FACEPOI Campus Verification',
+        priority: 'high',
+        idempotencyKey: `audit_reconciliation_${uid}`,
+      });
+    }
+    console.log(`[Audit] Reconciled ${auditRes.reconciledCount} unverified account(s) and ${fixedNotifs} contradictory notification(s).`);
+  }
+}
+
+runStartupVerificationAudit();
 
 function getEffectiveEnv(): NodeJS.ProcessEnv {
   return vault.getEffectiveEnv(process.env);
@@ -444,7 +577,8 @@ async function runStartupProbes(options?: { onlyZeroCredential?: boolean }): Pro
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '25mb' }));
+  app.use(apiGateway.middleware());
 
   const requireAdmin: express.RequestHandler = async (req, res, next) => {
     const check = await verifyFirebaseAdminBearer(req.headers.authorization);
@@ -992,6 +1126,641 @@ async function startServer() {
     }
   });
 
+  // Resilient student verification & profile store (ensures accounts can register even if cloud rules reject unverified emails)
+  const SubmitVerificationSchema = z.object({
+    ownerId: z.string().min(1).max(128),
+    fullName: z.string().min(1).max(120),
+    email: z.string().email().max(160),
+    universityId: z.string().min(1).max(64),
+    country: z.string().min(1).max(80),
+    faculty: z.string().min(1).max(140),
+    department: z.string().min(1).max(140),
+    level: z.string().min(1).max(24),
+    studentCategory: z.enum(['current_student', 'graduate_alumni', 'postgraduate', 'former_student']).optional(),
+    admissionYear: z.number().int().min(1950).max(2199).optional(),
+    matricNumber: z.string().min(1).max(64),
+    evidenceMethod: z.enum(['institutional_email', 'student_id_document', 'manual_review', 'authorized_api', 'ai_model_validated']),
+    institutionalEmail: z.string().max(160).optional(),
+    aiAdvisoryNote: z.string().max(800).optional(),
+    formatValidationStatus: z.enum([
+      'matched_confirmed_rule',
+      'matched_historical_rule',
+      'historical_verification_required',
+      'unconfirmed_department_code',
+      'no_independent_code',
+      'mismatch',
+      'missing',
+    ]).optional(),
+    matchedRuleLabel: z.string().max(180).optional(),
+    status: z.enum(['pending', 'manual_review', 'verified', 'rejected', 'source_unavailable', 'expired']),
+    reviewNote: z.string().max(500).optional(),
+    identityKey: z.string().min(1).max(160),
+    avatarDataUrl: z.string().max(350000).optional(),
+    age: z.number().int().min(15).max(110).optional(),
+    birthYear: z.number().int().min(1940).max(2015).optional(),
+    birthDate: z.string().max(30).optional(),
+  });
+
+  app.post('/api/student/check-duplicate-identity', (req, res) => {
+    const { identityKey, ownerId } = req.body || {};
+    if (!identityKey || typeof identityKey !== 'string') {
+      return res.status(400).json({ error: 'identityKey is required' });
+    }
+    const isDup = studentStore.checkDuplicateIdentity(identityKey, typeof ownerId === 'string' ? ownerId : undefined);
+    return res.json({ hasDuplicate: isDup });
+  });
+
+  // Public non-PII Founder & Owner identity descriptor (zero email, zero matricNumber)
+  app.get('/api/founder/identity', (_req, res) => {
+    return res.json({
+      ok: true,
+      founder: studentStore.getFounderPublicSummary(),
+    });
+  });
+
+  app.post('/api/student/verify-submit', async (req, res) => {
+    const rawBody = (req.body || {}) as Record<string, unknown>;
+    if (hasProtectedRoleTampering(rawBody)) {
+      return res.status(403).json({
+        error: 'Role and founder badge fields are server-managed and cannot be submitted by clients.',
+      });
+    }
+
+    const parsed = SubmitVerificationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid verification submission payload.', details: parsed.error.issues });
+    }
+    const payload = { ...parsed.data };
+
+    // Cryptographically verify founder token when Bearer header is provided
+    let verifiedFounderToken = false;
+    if (req.headers.authorization) {
+      const authCheck = await verifyFirebaseUserBearer(req.headers.authorization);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status).json({ error: authCheck.error });
+      }
+      if (authCheck.user.uid !== payload.ownerId) {
+        return res.status(403).json({ error: 'Cannot submit verification for another account.' });
+      }
+      verifiedFounderToken = isVerifiedFounderToken(authCheck.user);
+    }
+
+    const authMatch = verifiedRecordsRegistry.matchStudentRecord({
+      universityId: payload.universityId,
+      matricNumber: payload.matricNumber,
+      fullName: payload.fullName,
+      faculty: payload.faculty,
+      department: payload.department,
+      admissionYear: payload.admissionYear,
+    });
+
+    let notifTitle = 'Matriculation Format Validated';
+    let notifBody = '';
+    let notifPriority: 'high' | 'normal' = 'normal';
+
+    if (authMatch.matched) {
+      // 1. Authoritative Institutional Record Match (Official roster or live official university API match)
+      payload.status = 'verified';
+      payload.evidenceMethod = 'authorized_api';
+      payload.reviewNote = authMatch.reason;
+      notifTitle = 'Student Identity Verified Automatically';
+      notifBody = `Your student identity has been confirmed automatically against authorized institutional records (${authMatch.record?.sourceName || 'Official University Registry'}).`;
+      notifPriority = 'high';
+    } else if (authMatch.confidence === 'partial_mismatch') {
+      // 2. Mismatch against official records
+      payload.status = 'manual_review';
+      payload.evidenceMethod = 'manual_review';
+      payload.reviewNote = authMatch.reason;
+      notifTitle = 'Verification Status: Mismatch Detected';
+      notifBody = `${authMatch.reason} Routed to authorized manual review.`;
+      notifPriority = 'high';
+    } else {
+      // 3. No authoritative records currently imported or connected
+      // Format validation NEVER equals student identity verification!
+      const isFormatValid =
+        payload.formatValidationStatus === 'matched_confirmed_rule' ||
+        payload.formatValidationStatus === 'matched_historical_rule' ||
+        payload.formatValidationStatus === 'historical_verification_required';
+
+      payload.status = 'manual_review';
+      payload.evidenceMethod = 'manual_review';
+
+      if (isFormatValid) {
+        payload.reviewNote =
+          'Matriculation format is valid. Format validation does NOT confirm student identity — queued for authorized official record sync or manual administrator review.';
+        notifTitle = 'Matriculation Format Validated';
+        notifBody =
+          'Your matriculation number format and department details have been validated by FACEPOI Campus AI. Identity verification is queued awaiting official institutional evidence or authorized administrator review.';
+      } else {
+        payload.reviewNote = 'Awaiting official identity evidence or departmental confirmation.';
+        notifTitle = 'Awaiting Official Identity Evidence';
+        notifBody =
+          'Your registration is preserved. Official departmental confirmation or authorized student records are required before verification can complete.';
+      }
+    }
+
+    const out = studentStore.submitVerification(payload, { verifiedFounderToken });
+    if (!out.ok) {
+      return res.status(409).json({ error: 'An account with this university and matriculation number is already registered or under review.' });
+    }
+
+    if (payload.status === 'verified') {
+      verifiedRecordsRegistry.recordAuditLog({
+        action: 'auto_approved',
+        actor: 'system:authorized_roster_match',
+        universityId: payload.universityId,
+        targetId: out.requestId,
+        sourceName: authMatch.record?.sourceName || 'Authorized University Records',
+        summary: `Auto-approved ${payload.fullName} (${payload.matricNumber}) via exact match against "${authMatch.record?.sourceName}".`,
+      });
+    } else if (authMatch.confidence === 'partial_mismatch') {
+      verifiedRecordsRegistry.recordAuditLog({
+        action: 'partial_mismatch_flagged',
+        actor: 'system:authorized_roster_match',
+        universityId: payload.universityId,
+        targetId: out.requestId,
+        sourceName: authMatch.record?.sourceName,
+        summary: `Flagged partial mismatch for ${payload.matricNumber}: ${authMatch.reason}`,
+      });
+    }
+
+    apiGateway.responseCache.delete('public_profiles_list');
+    // Privacy guarantee: never index founder's private matricNumber into public search tokens
+    const isFounder = studentStore.isFounderOwnerUid(payload.ownerId);
+    partitionedDb.indexSearchDocument({
+      docId: `student_${payload.ownerId}`,
+      universityId: payload.universityId,
+      kind: 'student',
+      tokens: isFounder
+        ? `${payload.fullName} Founder Owner FACEPOI CAMPUS`
+        : `${payload.fullName} ${payload.matricNumber} ${payload.department} ${payload.faculty}`,
+      title: payload.fullName,
+    });
+
+    // Truthful, non-contradictory notification matching server-side decision
+    notificationEngine.dispatchNotification({
+      recipientId: payload.ownerId,
+      eventType: 'ai_verification_result',
+      category: 'verification',
+      title: notifTitle,
+      body: notifBody,
+      senderName: 'FACEPOI Campus Verification',
+      targetType: 'profile',
+      targetId: payload.ownerId,
+      targetUniversityId: payload.universityId,
+      priority: notifPriority,
+      idempotencyKey: `verif_${payload.status}_${out.requestId}`,
+    });
+
+    realtimeGateway.broadcastAll({
+      type: 'profile_update',
+      ownerId: payload.ownerId,
+      verificationStatus: payload.status,
+      ts: Date.now(),
+    });
+
+    return res.status(201).json({
+      ...out,
+      reviewNote: payload.reviewNote,
+      autoApproved: out.status === 'verified',
+      authoritativeMatch: authMatch.confidence,
+      notificationTitle: notifTitle,
+      notificationBody: notifBody,
+    });
+  });
+
+  app.get('/api/student/profile/:uid', async (req, res) => {
+    const uid = req.params.uid;
+    const profile = studentStore.getProfile(uid);
+    if (!profile) {
+      return res.json({ ok: true, profile: null });
+    }
+
+    let canViewPrivate = false;
+    if (req.headers.authorization) {
+      const authCheck = await verifyFirebaseUserBearer(req.headers.authorization);
+      if (authCheck.ok) {
+        if (authCheck.user.uid === uid) {
+          canViewPrivate = true;
+          // Auto-bind locked founder account if verified founder token signs in
+          if (isVerifiedFounderToken(authCheck.user) && !studentStore.getFounderOwnerUid()) {
+            studentStore.bindVerifiedFounderAccount(uid);
+          }
+        } else {
+          const adminCheck = await verifyFirebaseAdminBearer(req.headers.authorization);
+          if (adminCheck.ok) canViewPrivate = true;
+        }
+      }
+    }
+
+    return res.json({
+      ok: true,
+      profile: sanitizeProfileForViewer(profile, canViewPrivate),
+    });
+  });
+
+  app.post('/api/student/profile/:uid', async (req, res) => {
+    const uid = req.params.uid;
+    const patch = req.body;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return res.status(400).json({ error: 'Invalid patch payload' });
+    }
+
+    // Strict server-side authorization: users can only edit their own profile
+    const authCheck = await verifyFirebaseUserBearer(req.headers.authorization);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ error: authCheck.error });
+    }
+    if (authCheck.user.uid !== uid) {
+      return res.status(403).json({ error: 'You may only update your own profile.' });
+    }
+
+    // Explicitly block any attempt to assign, remove, or spoof roles or founder badges
+    if (hasProtectedRoleTampering(patch as Record<string, unknown>)) {
+      return res.status(403).json({
+        error: 'Protected role and Founder & Owner badge attributes cannot be modified via profile updates.',
+      });
+    }
+
+    const safePatch = stripProtectedProfilePatchFields(patch as Record<string, unknown>);
+    const updated = studentStore.updateProfile(uid, safePatch);
+    apiGateway.responseCache.delete('public_profiles_list');
+    realtimeGateway.broadcastAll({
+      type: 'profile_update',
+      ownerId: uid,
+      fullName: updated.fullName,
+      avatarDataUrl: updated.avatarDataUrl,
+      avatarUrl: updated.avatarUrl,
+      coverDataUrl: updated.coverDataUrl,
+      coverUrl: updated.coverUrl,
+      role: updated.role,
+      isFounderOwner: updated.isFounderOwner === true,
+      ts: Date.now(),
+    });
+    return res.json({ ok: true, profile: updated });
+  });
+
+  // Protected role-management endpoint (strictly forbids granting/revoking FOUNDER_OWNER)
+  app.post('/api/admin/roles', requireAdmin, (req, res) => {
+    const { targetUid, role } = (req.body || {}) as { targetUid?: unknown; role?: unknown };
+    if (typeof targetUid !== 'string' || !targetUid.trim()) {
+      return res.status(400).json({ error: 'targetUid is required.' });
+    }
+    const allowedRoles = ['student', 'moderator', 'university_admin', 'platform_owner', FOUNDER_OWNER_ROLE];
+    if (typeof role !== 'string' || !allowedRoles.includes(role)) {
+      return res.status(400).json({ error: 'Invalid role value.' });
+    }
+    const result = studentStore.assignUserRole(targetUid.trim(), role as any);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    apiGateway.responseCache.delete('public_profiles_list');
+    return res.json({ ok: true, profile: result.profile });
+  });
+
+  app.get('/api/student/public-profiles', (_req, res) => {
+    const { value: list } = apiGateway.getCachedOrCompute('public_profiles_list', 10_000, () =>
+      studentStore.getAllPublicProfiles()
+    );
+    return res.json({ ok: true, profiles: list });
+  });
+
+  app.get('/api/student/verification-requests', requireAdmin, (_req, res) => {
+    const list = studentStore.getAllVerificationRequests();
+    return res.json({ ok: true, requests: list });
+  });
+
+  // Authorized University Records Registry & Admin Verification Review
+  const ImportRecordsSchema = z.object({
+    sourceName: z.string().trim().min(2).max(120),
+    universityId: z.string().trim().min(2).max(64),
+    records: z
+      .array(
+        z.object({
+          matricNumber: z.string().trim().min(3).max(64),
+          fullName: z.string().trim().min(2).max(120),
+          faculty: z.string().trim().max(120).optional(),
+          department: z.string().trim().max(120).optional(),
+          admissionYear: z.number().int().min(1950).max(2100).optional(),
+          institutionalEmail: z.string().trim().max(160).optional(),
+        })
+      )
+      .min(1)
+      .max(500),
+  });
+
+  app.get('/api/admin/verification/sources', requireAdmin, (_req, res) => {
+    const summary = verifiedRecordsRegistry.getSourcesSummary();
+    const pendingCount = studentStore
+      .getAllVerificationRequests()
+      .filter((r) => r.status === 'manual_review' || r.status === 'pending' || r.status === 'source_unavailable').length;
+    return res.json({ ok: true, ...summary, pendingManualCount: pendingCount });
+  });
+
+  app.get('/api/admin/verification/records', requireAdmin, (req, res) => {
+    const uni = typeof req.query.universityId === 'string' ? req.query.universityId : undefined;
+    return res.json({ ok: true, records: verifiedRecordsRegistry.listRecords(uni, 200) });
+  });
+
+  app.post('/api/admin/verification/records/import', requireAdmin, (req, res) => {
+    const parsed = ImportRecordsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid roster import payload.', details: parsed.error.issues });
+    }
+    const adminEmail = (req as { adminEmail?: string }).adminEmail || 'admin';
+    const result = verifiedRecordsRegistry.importRecords(
+      parsed.data.records.map((r) => ({
+        ...r,
+        universityId: parsed.data.universityId,
+        sourceName: parsed.data.sourceName,
+      })),
+      adminEmail
+    );
+    return res.status(201).json({ ok: true, ...result });
+  });
+
+  app.get('/api/admin/verification/audit-logs', requireAdmin, (req, res) => {
+    const rawLimit = Number.parseInt(String(req.query.limit || '100'), 10);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
+    return res.json({ ok: true, logs: verifiedRecordsRegistry.listAuditLogs(limit) });
+  });
+
+  app.delete('/api/admin/verification/records/:id', requireAdmin, (req, res) => {
+    const adminEmail = (req as { adminEmail?: string }).adminEmail || 'admin';
+    const ok = verifiedRecordsRegistry.deleteRecord(req.params.id, adminEmail);
+    return res.json({ ok });
+  });
+
+  const AdminReviewSchema = z.object({
+    requestId: z.string().min(1).max(128),
+    ownerId: z.string().max(128).optional(),
+    decision: z.enum(['verified', 'rejected']),
+    note: z.string().trim().min(1).max(500),
+    faculty: z.string().trim().max(120).optional(),
+    department: z.string().trim().max(120).optional(),
+  });
+
+  app.post('/api/admin/verification/review', requireAdmin, (req, res) => {
+    const parsed = AdminReviewSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid review payload.', details: parsed.error.issues });
+    }
+    const adminEmail = (req as { adminEmail?: string }).adminEmail || 'admin';
+    const out = studentStore.reviewVerificationRequest({
+      requestId: parsed.data.requestId,
+      ownerId: parsed.data.ownerId,
+      decision: parsed.data.decision,
+      reviewNote: parsed.data.note,
+      reviewedBy: adminEmail,
+      faculty: parsed.data.faculty,
+      department: parsed.data.department,
+    });
+    if (!out.ok || !out.profile) {
+      return res.status(404).json({ error: 'Verification request or student profile not found.' });
+    }
+
+    apiGateway.responseCache.delete('public_profiles_list');
+    const recipientId = out.profile.ownerId;
+    const isApproved = parsed.data.decision === 'verified';
+    verifiedRecordsRegistry.recordAuditLog({
+      action: isApproved ? 'manual_approved' : 'manual_rejected',
+      actor: adminEmail,
+      universityId: out.profile.universityId,
+      targetId: parsed.data.requestId,
+      summary: `${isApproved ? 'Approved' : 'Rejected'} verification for ${out.profile.fullName} (${out.profile.matricNumber || 'n/a'}): ${parsed.data.note}`,
+    });
+    const assignmentNote =
+      parsed.data.faculty || parsed.data.department
+        ? ` Updated assignment: ${out.profile.faculty} / ${out.profile.department}.`
+        : '';
+
+    notificationEngine.dispatchNotification({
+      recipientId,
+      eventType: 'ai_verification_result',
+      category: 'verification',
+      title: isApproved ? 'Student Verification Approved' : 'Student Verification Needs Attention',
+      body: `${parsed.data.note}${assignmentNote}`,
+      senderName: 'FACEPOI Campus Verification',
+      targetType: 'profile',
+      targetId: recipientId,
+      targetUniversityId: out.profile.universityId,
+      priority: 'high',
+      idempotencyKey: `verif_admin_${parsed.data.requestId}_${parsed.data.decision}_${Date.now()}`,
+    });
+
+    realtimeGateway.broadcastAll({
+      type: 'profile_update',
+      ownerId: recipientId,
+      verificationStatus: parsed.data.decision,
+      faculty: out.profile.faculty,
+      department: out.profile.department,
+      ts: Date.now(),
+    });
+
+    return res.json({ ok: true, request: out.request, profile: out.profile });
+  });
+
+  // Real-time Notification Engine Endpoints
+  const DispatchNotificationSchema = z.object({
+    recipientId: z.string().min(1).max(128),
+    eventType: z.string().min(1).max(64),
+    category: z.enum(['messages', 'social', 'followers', 'security', 'campus', 'ai', 'verification', 'system']).optional(),
+    title: z.string().min(1).max(140),
+    body: z.string().min(1).max(400),
+    senderId: z.string().max(128).optional(),
+    senderName: z.string().max(120).optional(),
+    senderAvatar: z.string().max(350000).optional(),
+    senderHandle: z.string().max(48).optional(),
+    targetType: z.enum(['post', 'comment', 'message', 'thread', 'profile', 'event', 'resource', 'listing', 'verification', 'settings', 'ai']).optional(),
+    targetId: z.string().max(128).optional(),
+    targetUniversityId: z.string().max(64).optional(),
+    actionUrl: z.string().max(300).optional(),
+    priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(),
+    idempotencyKey: z.string().max(160).optional(),
+    channel: z.enum(['in_app', 'push', 'email', 'sms']).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  });
+
+  app.post('/api/notifications/dispatch', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit(ip, 80)) {
+      return res.status(429).json({ error: 'Notification rate limit exceeded. Slow down.' });
+    }
+    const parsed = DispatchNotificationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid notification dispatch payload.', details: parsed.error.issues });
+    }
+    const result = notificationEngine.dispatchNotification(parsed.data as any);
+    if (result.notification?.targetUniversityId) {
+      realtimeGateway.broadcastToUniversity(result.notification.targetUniversityId, {
+        type: 'notification',
+        notificationId: result.notification.id,
+        category: result.notification.category,
+      });
+    }
+    return res.status(200).json(result);
+  });
+
+  app.get('/api/notifications/stream', (req, res) => {
+    const recipientId = String(req.query.recipientId || '').trim();
+    if (!recipientId) {
+      return res.status(400).json({ error: 'recipientId query parameter is required.' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sseId = `sse_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const unregisterSse = realtimeGateway.registerSseClient(sseId, recipientId);
+
+    const unreadCount = notificationEngine.getUnreadCount(recipientId);
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, unreadCount })}\n\n`);
+
+    const onNotification = (notif: { recipientId: string }) => {
+      if (notif.recipientId === recipientId) {
+        res.write(`event: notification\ndata: ${JSON.stringify(notif)}\n\n`);
+      }
+    };
+
+    notificationEngine.on('notification', onNotification);
+
+    const keepAlive = setInterval(() => {
+      res.write(`: ping ${Date.now()}\n\n`);
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unregisterSse();
+      notificationEngine.off('notification', onNotification);
+    });
+  });
+
+  app.get('/api/notifications', (req, res) => {
+    const recipientId = String(req.query.recipientId || '').trim();
+    if (!recipientId) {
+      return res.status(400).json({ error: 'recipientId query parameter is required.' });
+    }
+    const category = req.query.category ? String(req.query.category) : undefined;
+    const unreadOnly = req.query.unreadOnly === 'true';
+    const limit = req.query.limit ? Number(req.query.limit) : 30;
+    const offset = req.query.offset ? Number(req.query.offset) : 0;
+
+    const out = notificationEngine.getNotifications(recipientId, { category, unreadOnly, limit, offset });
+    return res.json({ ok: true, ...out });
+  });
+
+  app.get('/api/notifications/unread-count/:uid', (req, res) => {
+    const uid = req.params.uid;
+    const count = notificationEngine.getUnreadCount(uid);
+    return res.json({ ok: true, unreadCount: count });
+  });
+
+  app.post('/api/notifications/read-all', (req, res) => {
+    const recipientId = String(req.body?.recipientId || '').trim();
+    if (!recipientId) return res.status(400).json({ error: 'recipientId is required in body.' });
+    const count = notificationEngine.markAllAsRead(recipientId);
+    return res.json({ ok: true, markedCount: count });
+  });
+
+  app.post('/api/notifications/device-token', (req, res) => {
+    const { token, userId, platform, deviceName, userAgent } = req.body || {};
+    if (!token || !userId) {
+      return res.status(400).json({ error: 'token and userId are required.' });
+    }
+    notificationEngine.registerDeviceToken({
+      token: String(token),
+      userId: String(userId),
+      platform: platform === 'android' ? 'android' : platform === 'ios' ? 'ios' : 'web',
+      deviceName: deviceName ? String(deviceName) : undefined,
+      userAgent: userAgent ? String(userAgent) : (req.headers['user-agent'] as string | undefined),
+      registeredAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
+      active: true,
+    });
+    return res.json({ ok: true, message: 'Device token registered successfully.' });
+  });
+
+  app.delete('/api/notifications/device-token', (req, res) => {
+    const token = (req.body && req.body.token) || req.query.token;
+    const userId = (req.body && req.body.userId) || req.query.userId;
+    if (!token || !userId) {
+      return res.status(400).json({ error: 'token and userId are required.' });
+    }
+    const removed = notificationEngine.unregisterDeviceToken(String(token), String(userId));
+    return res.json({ ok: true, removed });
+  });
+
+  app.get('/api/notifications/devices/:uid', (req, res) => {
+    const uid = req.params.uid;
+    const tokens = notificationEngine.getDeviceTokens(uid);
+    return res.json({ ok: true, devices: tokens });
+  });
+
+  app.post('/api/notifications/:id/read', (req, res) => {
+    const id = req.params.id;
+    const recipientId = String(req.body?.recipientId || '').trim();
+    if (!recipientId) return res.status(400).json({ error: 'recipientId is required in body.' });
+    const marked = notificationEngine.markAsRead(id, recipientId);
+    return res.json({ ok: marked });
+  });
+
+  app.delete('/api/notifications/:id', (req, res) => {
+    const id = req.params.id;
+    const recipientId = String(req.query.recipientId || req.body?.recipientId || '').trim();
+    if (!recipientId) return res.status(400).json({ error: 'recipientId is required.' });
+    const deleted = notificationEngine.deleteNotification(id, recipientId);
+    return res.json({ ok: deleted });
+  });
+
+  app.get('/api/notifications/preferences/:uid', (req, res) => {
+    const uid = req.params.uid;
+    const prefs = notificationEngine.getPreferences(uid);
+    return res.json({ ok: true, preferences: prefs });
+  });
+
+  app.post('/api/notifications/preferences/:uid', (req, res) => {
+    const uid = req.params.uid;
+    const patch = req.body;
+    if (!patch || typeof patch !== 'object') {
+      return res.status(400).json({ error: 'Invalid preferences payload' });
+    }
+    const updated = notificationEngine.updatePreferences(uid, patch);
+    return res.json({ ok: true, preferences: updated });
+  });
+
+  // Push relay status & dispatch endpoint (reports honestly whether server FCM/VAPID keys exist)
+  app.post('/api/notifications/send-push', (req, res) => {
+    const { recipientId, title, body } = req.body || {};
+    if (!recipientId || !title) {
+      return res.status(400).json({ error: 'recipientId and title are required.' });
+    }
+    const effectiveEnv = getEffectiveEnv();
+    const fcmConfigured = Boolean(
+      effectiveEnv.FIREBASE_SERVICE_ACCOUNT_JSON || effectiveEnv.FCM_SERVER_KEY || effectiveEnv.VAPID_PRIVATE_KEY
+    );
+    const tokens = notificationEngine.getDeviceTokens(recipientId);
+    const result = notificationEngine.dispatchNotification({
+      recipientId,
+      eventType: 'system_general',
+      category: 'system',
+      title,
+      body: body || 'Test notification alert',
+      channel: fcmConfigured && tokens.length > 0 ? 'push' : 'in_app',
+    });
+    return res.json({
+      ok: true,
+      fcmPushConfigured: fcmConfigured,
+      registeredTokensCount: tokens.length,
+      inAppRealtimeDelivered: Boolean(result.notification),
+      note: fcmConfigured
+        ? 'Notification dispatched via server stream and push queue.'
+        : 'Delivered via in-app real-time SSE stream. External closed-app FCM push requires FCM_SERVER_KEY or FIREBASE_SERVICE_ACCOUNT_JSON.',
+      notification: result.notification,
+    });
+  });
+
   // Advisory-only OCR / verification check — branded strictly as FACEPOI Campus AI
   app.post('/api/ai/verify-document', async (req, res) => {
     const ip = req.ip || 'unknown';
@@ -1309,6 +2078,1175 @@ async function startServer() {
     }
   });
 
+  // =========================================================================
+  // Media Object Storage Routes (Photos, Videos, Voice Notes, Documents)
+  // =========================================================================
+  const MediaUploadSchema = z.object({
+    fileName: z.string().trim().min(1).max(160),
+    mimeType: z.string().trim().min(3).max(120),
+    base64: z.string().min(4).max(24_000_000),
+    folder: z.enum(['posts', 'stories', 'messages', 'avatars', 'covers', 'ai']).optional().default('posts'),
+    ownerId: z.string().trim().max(128).optional(),
+  });
+
+  const SAFE_MEDIA_MIME = /^(image\/(jpeg|jpg|png|webp|gif)|video\/(mp4|webm|quicktime)|audio\/(webm|ogg|mpeg|mp3|wav|mp4|aac)|application\/(pdf|msword|vnd\.openxmlformats-officedocument\.(wordprocessingml\.document|presentationml\.presentation)|vnd\.ms-powerpoint)|text\/plain)$/i;
+
+  app.post('/api/media/upload', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit(ip, 40)) {
+      return res.status(429).json({ error: 'Upload rate limit reached. Please wait a moment.' });
+    }
+    const parsed = MediaUploadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid media upload payload.' });
+    }
+    const { fileName, mimeType, base64, folder, ownerId } = parsed.data;
+    if (!SAFE_MEDIA_MIME.test(mimeType)) {
+      return res.status(400).json({ error: `Unsupported media format: ${mimeType}` });
+    }
+
+    const stripped = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
+    const buf = Buffer.from(stripped, 'base64');
+    if (buf.length === 0 || buf.length > 18 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Uploaded file must be between 1 byte and 18 MB.' });
+    }
+
+    const extMatch = fileName.match(/\.([a-zA-Z0-9]{1,8})$/);
+    const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
+    const ownerSeg = (ownerId || 'anon').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'anon';
+    const key = `${folder}/${ownerSeg}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const meta = objectStore.putObject(key, buf, mimeType);
+    const integrity = objectStore.verifyIntegrity(meta.key);
+    return res.status(201).json({
+      ok: integrity.ok,
+      key: meta.key,
+      url: `/api/media/${meta.key}`,
+      checksumSha256: meta.checksumSha256,
+      sizeBytes: meta.sizeBytes,
+      mimeType: meta.contentType,
+    });
+  });
+
+  app.get('/api/media/upload/status/:uploadId', (req, res) => {
+    const status = objectStore.getResumableUploadStatus(req.params.uploadId);
+    if (!status) return res.status(404).json({ error: 'Upload session not found.' });
+    return res.json({ ok: true, ...status });
+  });
+
+  app.get(/^\/api\/media\/(.+)$/, (req, res) => {
+    const rawParam = (req.params as Record<string, string | string[]>)[0];
+    const joinedKey = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam || '');
+    try {
+      const found = objectStore.getObject(joinedKey);
+      if (!found) {
+        return res.status(404).json({ error: 'Media asset not found.' });
+      }
+      const { data, meta } = found;
+      const total = data.length;
+      const rangeHeader = req.headers.range;
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', meta.contentType || 'application/octet-stream');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+      if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+        const parts = rangeHeader.replace(/bytes=/, '').split('-');
+        const start = Math.max(0, Number.parseInt(parts[0] || '0', 10));
+        const end = parts[1] ? Math.min(total - 1, Number.parseInt(parts[1], 10)) : total - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        const chunk = data.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunk.length));
+        res.end(chunk);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(total));
+      res.end(data);
+    } catch {
+      return res.status(400).json({ error: 'Invalid media path.' });
+    }
+  });
+
+  app.delete(/^\/api\/media\/(.+)$/, async (req, res) => {
+    const authCheck = await verifyFirebaseUserBearer(req.headers.authorization);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ error: authCheck.error });
+    }
+    const rawParam = (req.params as Record<string, string | string[]>)[0];
+    const joinedKey = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam || '');
+    const parts = joinedKey.split('/');
+    const keyOwner = parts[1];
+    const isAuthorizedAdmin = ['facepoicampus@gmail.com', 'prosperirhebhude41@gmail.com'].includes(
+      authCheck.user.email
+    );
+    if (keyOwner && keyOwner !== authCheck.user.uid && !isAuthorizedAdmin) {
+      return res.status(403).json({ error: 'You do not have permission to delete this media asset.' });
+    }
+    try {
+      const deleted = objectStore.deleteObject(joinedKey);
+      return res.json({ ok: deleted });
+    } catch {
+      return res.status(400).json({ error: 'Invalid media key.' });
+    }
+  });
+
+  // Resumable chunked uploads for interrupted photo/video uploads
+  const ResumableInitSchema = z.object({
+    fileName: z.string().trim().min(1).max(160),
+    mimeType: z.string().trim().min(3).max(120),
+    totalSizeBytes: z.number().int().min(1).max(18 * 1024 * 1024),
+    totalChunks: z.number().int().min(1).max(200),
+    folder: z.enum(['posts', 'stories', 'messages', 'avatars', 'covers', 'ai']).default('posts'),
+    ownerId: z.string().trim().max(80).optional(),
+  });
+
+  app.post('/api/media/upload/init', (req, res) => {
+    const parsed = ResumableInitSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid resumable upload init payload.' });
+    }
+    const { fileName, mimeType, totalSizeBytes, totalChunks, folder, ownerId } = parsed.data;
+    if (!SAFE_MEDIA_MIME.test(mimeType)) {
+      return res.status(400).json({ error: `Unsupported media format: ${mimeType}` });
+    }
+    const extMatch = fileName.match(/\.([a-zA-Z0-9]{1,8})$/);
+    const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
+    const ownerSeg = (ownerId || 'anon').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'anon';
+    const key = `${folder}/${ownerSeg}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const session = objectStore.initResumableUpload({
+      key,
+      contentType: mimeType,
+      totalChunks,
+      totalSizeBytes,
+      ownerId: ownerSeg,
+    });
+    return res.status(201).json({ ok: true, ...session, key });
+  });
+
+  app.post('/api/media/upload/chunk', (req, res) => {
+    const { uploadId, chunkIndex, base64 } = req.body || {};
+    if (typeof uploadId !== 'string' || typeof chunkIndex !== 'number' || typeof base64 !== 'string') {
+      return res.status(400).json({ error: 'uploadId, chunkIndex, and base64 chunk data are required.' });
+    }
+    try {
+      const stripped = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
+      const buf = Buffer.from(stripped, 'base64');
+      if (buf.length === 0 || buf.length > 4 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Chunk must be between 1 byte and 4 MB.' });
+      }
+      const status = objectStore.putUploadChunk(uploadId, chunkIndex, buf);
+      return res.json(status);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Chunk upload failed.' });
+    }
+  });
+
+  app.post('/api/media/upload/complete', (req, res) => {
+    const { uploadId } = req.body || {};
+    if (typeof uploadId !== 'string' || !uploadId.trim()) {
+      return res.status(400).json({ error: 'uploadId is required.' });
+    }
+    try {
+      const meta = objectStore.completeResumableUpload(uploadId);
+      const integrity = objectStore.verifyIntegrity(meta.key);
+      return res.status(201).json({
+        ok: integrity.ok,
+        key: meta.key,
+        url: `/api/media/${meta.key}`,
+        checksumSha256: meta.checksumSha256,
+        sizeBytes: meta.sizeBytes,
+        mimeType: meta.contentType,
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Could not finalize upload.' });
+    }
+  });
+
+  // Public sanitized service-isolation & AI availability endpoints (ZERO vendor names or secrets)
+  app.get('/api/system/service-status', (_req, res) => {
+    res.json(
+      selfHealingEngine.getPublicServicesStatus({
+        engine,
+        storage: objectStore,
+        database: partitionedDb,
+        realtime: realtimeGateway,
+        effectiveEnv: getEffectiveEnv(),
+      })
+    );
+  });
+
+  app.get('/api/ai/status', (_req, res) => {
+    res.json(selfHealingEngine.getPublicAiStatus(engine));
+  });
+
+  app.get('/api/realtime/presence', (req, res) => {
+    const viewerId = typeof req.query.viewerId === 'string' ? req.query.viewerId : null;
+    const rawIds = typeof req.query.userIds === 'string' ? req.query.userIds : '';
+    const requestedIds = rawIds ? rawIds.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const presenceMap =
+      requestedIds.length > 0 ? presenceManager.queryManyForViewer(requestedIds, viewerId) : undefined;
+    return res.json({
+      ok: true,
+      onlineUserIds: presenceManager.getOnlineUserIds(),
+      ...(presenceMap ? { presenceMap } : {}),
+    });
+  });
+
+  app.post('/api/presence/heartbeat', (req, res) => {
+    const { userId, sessionId, deviceLabel } = req.body || {};
+    if (typeof userId !== 'string' || !userId.trim() || typeof sessionId !== 'string' || !sessionId.trim()) {
+      return res.status(400).json({ error: 'userId and sessionId are required.' });
+    }
+    const out = presenceManager.touchSession({
+      userId: userId.trim().slice(0, 128),
+      sessionId: sessionId.trim().slice(0, 128),
+      deviceLabel: typeof deviceLabel === 'string' ? deviceLabel.slice(0, 64) : undefined,
+    });
+    return res.json({ ok: true, ...out, ttlMs: presenceManager.heartbeatTtlMs });
+  });
+
+  app.post('/api/presence/disconnect', (req, res) => {
+    let body = req.body;
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        body = {};
+      }
+    }
+    const { sessionId } = body || {};
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      return res.status(400).json({ error: 'sessionId is required.' });
+    }
+    const out = presenceManager.disconnectSession(sessionId.trim().slice(0, 128));
+    return res.json({ ok: true, ...out });
+  });
+
+  app.post('/api/presence/query', (req, res) => {
+    const { viewerUserId, targetUserIds } = req.body || {};
+    const ids = Array.isArray(targetUserIds) ? targetUserIds.map(String).slice(0, 250) : [];
+    const viewer = typeof viewerUserId === 'string' && viewerUserId.trim() ? viewerUserId.trim() : null;
+    const presenceMap = presenceManager.queryManyForViewer(ids, viewer);
+    return res.json({ ok: true, presenceMap });
+  });
+
+  app.get('/api/presence/privacy/:uid', (req, res) => {
+    const privacy = presenceManager.getPrivacy(req.params.uid);
+    return res.json({ ok: true, privacy });
+  });
+
+  app.post('/api/presence/privacy', async (req, res) => {
+    const authCheck = await verifyFirebaseUserBearer(req.headers.authorization);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ error: authCheck.error });
+    }
+    const PrivacySchema = z.object({
+      activeStatusEnabled: z.boolean().optional(),
+      onlineVisibility: z.enum(['everyone', 'followers', 'contacts', 'nobody']).optional(),
+      lastActiveVisibility: z.enum(['everyone', 'followers', 'contacts', 'nobody']).optional(),
+    });
+    const parsed = PrivacySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid privacy settings payload.' });
+    }
+    const next = presenceManager.setPrivacy(authCheck.user.uid, parsed.data);
+    return res.json({ ok: true, privacy: next });
+  });
+
+  app.post('/api/presence/block', async (req, res) => {
+    const authCheck = await verifyFirebaseUserBearer(req.headers.authorization);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ error: authCheck.error });
+    }
+    const { targetUserId, blocked } = req.body || {};
+    if (typeof targetUserId !== 'string' || !targetUserId.trim() || typeof blocked !== 'boolean') {
+      return res.status(400).json({ error: 'targetUserId and boolean blocked are required.' });
+    }
+    presenceManager.setBlockedStatus(authCheck.user.uid, targetUserId.trim().slice(0, 128), blocked);
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/presence/edges', (req, res) => {
+    const { userId, followingIds, contactIds } = req.body || {};
+    if (typeof userId !== 'string' || !userId.trim()) {
+      return res.status(400).json({ error: 'userId is required.' });
+    }
+    const cleanUid = userId.trim().slice(0, 128);
+    if (Array.isArray(followingIds)) {
+      for (const fid of followingIds.slice(0, 300)) {
+        if (typeof fid === 'string' && fid.trim()) {
+          presenceManager.recordFollowEdge(cleanUid, fid.trim().slice(0, 128), true);
+        }
+      }
+    }
+    if (Array.isArray(contactIds)) {
+      for (const cid of contactIds.slice(0, 300)) {
+        if (typeof cid === 'string' && cid.trim()) {
+          presenceManager.recordContactPair(cleanUid, cid.trim().slice(0, 128));
+        }
+      }
+    }
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/presence/stats', (_req, res) => {
+    return res.json({ ok: true, ...presenceManager.getSnapshot() });
+  });
+
+  // =========================================================================
+  // Streaming FACEPOI Campus AI & Persistent AI Conversations
+  // =========================================================================
+  const StreamAssistSchema = AssistSchema.extend({
+    prompt: z.string().trim().min(1).max(6000),
+    imageBase64: z.string().max(8_000_000).optional(),
+    imageMimeType: z.enum(['image/jpeg', 'image/png', 'image/webp']).optional(),
+    docText: z.string().max(24_000).optional(),
+  });
+
+  app.post('/api/ai/assist/stream', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit(ip, 30)) {
+      return res.status(429).json({ error: 'Please wait a moment before sending another question to FACEPOI Campus AI.' });
+    }
+    const parsed = StreamAssistSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Please enter a valid message or attachment for FACEPOI Campus AI.' });
+    }
+
+    const { prompt, mode, history, universityName, faculty, imageBase64, imageMimeType, docText } = parsed.data;
+    const historySnippet = history
+      .slice(-10)
+      .map((h) => `${h.role === 'user' ? 'Student' : 'FACEPOI Campus AI'}: ${h.text}`)
+      .join('\n');
+    const docSection = docText?.trim()
+      ? `\n\nAttached study document content:\n"""\n${docText.trim().slice(0, 18_000)}\n"""\n`
+      : '';
+    const composedPrompt = historySnippet
+      ? `Recent conversation:\n${historySnippet}${docSection}\n\nStudent request: ${prompt}`
+      : `${docSection}${prompt}`.trim();
+
+    const modeGuidance: Record<string, string> = {
+      study: 'Explain academic concepts clearly with worked examples and key revision takeaways.',
+      tutor: 'Act as a patient university tutor. Break complex ideas down step-by-step and check understanding.',
+      past_questions: 'Help analyze and solve university past questions with clear marking-scheme reasoning.',
+      plan: 'Create a realistic structured study timetable with active recall milestones.',
+      summarize: 'Summarize notes into crisp headings, key definitions, and likely exam questions.',
+      campus: 'Help the student navigate campus life without inventing official university dates or fees.',
+      opportunities: 'Guide the student on legitimate scholarship and internship discovery strategies without inventing deadlines.',
+      business: 'Provide practical student entrepreneurship, pricing, and campus business growth advice.',
+      community: 'Suggest healthy student clubs, study groups, and university community-building ideas.',
+      research: 'Assist with academic research outlines, literature review strategies, and citation clarity.',
+    };
+
+    const systemInstruction = [
+      'You are FACEPOI Campus AI, the official intelligent university assistant inside FACEPOI CAMPUS.',
+      `Active institution context: ${universityName} · Faculty: ${faculty}.`,
+      modeGuidance[mode] || modeGuidance.study,
+      'IMPORTANT IDENTITY RULE: Always identify yourself strictly as "FACEPOI Campus AI". Never mention third-party AI company names, underlying APIs, model identifiers, hosting infrastructure, or internal failover.',
+      'Be honest, accurate, and concise. Never fabricate official student records, grades, fees, or institutional endorsements.',
+    ].join('\n');
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+
+    const writeEvent = (eventName: string, payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    runtimeStats.aiRequestsTotal += 1;
+    const studentKey = String(req.body?.studentId || req.ip || 'anon');
+    const slot = await selfHealingEngine.acquireAiSlot(studentKey, controller.signal);
+    if (!slot.ok) {
+      writeEvent('error', {
+        error: slot.message,
+        retryAfterSec: slot.retryAfterSec,
+      });
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    try {
+      const strippedImg = imageBase64
+        ? (imageBase64.includes(',') ? imageBase64.slice(imageBase64.indexOf(',') + 1) : imageBase64)
+        : undefined;
+
+      try {
+        const streamed = await executeGeminiStreamingAi({
+          env: getEffectiveEnv(),
+          prompt: composedPrompt,
+          systemInstruction,
+          imageBase64: strippedImg,
+          imageMimeType,
+          signal: controller.signal,
+          onToken: (token) => {
+            writeEvent('delta', { token });
+          },
+        });
+        engine.markSuccess('gemini-llm', streamed.latencyMs, { isProbe: false });
+        runtimeStats.aiRequestsSucceeded += 1;
+        runtimeStats.lastAiLatencyMs = streamed.latencyMs;
+        runtimeStats.lastProviderUsed = 'FACEPOI Primary AI';
+        runtimeStats.lastAiError = null;
+        selfHealingEngine.resolveOpenIncidentsForCategory('ai', 'Primary AI request succeeded.');
+        writeEvent('done', { reply: streamed.text, assistant: 'FACEPOI Campus AI', mode });
+        res.end();
+        return;
+      } catch (primaryErr) {
+        if (controller.signal.aborted || (primaryErr instanceof Error && primaryErr.message === 'ABORTED')) {
+          res.end();
+          return;
+        }
+        selfHealingEngine.recordIncident({
+          service: 'ai',
+          category: 'ai',
+          severity: 'warning',
+          status: 'recovering',
+          providerId: 'gemini-llm',
+          summary: 'Primary AI request failed; attempting automatic compatible failover.',
+        });
+        // Failover through non-streaming AI providers if primary streaming failed (text-only fallback)
+        const dedup = engine.dedupKey(`stream_fb::${mode}::${universityName}::${composedPrompt.slice(0, 500)}`);
+        const outcome = await executeWithFailover<{ reply: string; mode: string }>(engine, {
+          category: 'ai_llm',
+          capabilityPool: 'ai_llm',
+          idempotent: true,
+          operationName: `assist_stream_fallback:${mode}`,
+          payloadHash: dedup,
+          filterCandidate: (p) => p.id !== 'gemini-llm' && Boolean(PROVIDER_ADAPTERS[p.id]?.executeAi),
+          executor: async (candidate) => {
+            const resOut = await callAiProvider(candidate, composedPrompt, systemInstruction);
+            return {
+              result: { reply: resOut.text, mode },
+              latencyMs: resOut.latencyMs,
+              rateLimitRemaining: resOut.rateLimitRemaining,
+              rateLimitResetAt: resOut.rateLimitResetAt,
+            };
+          },
+        });
+        if (outcome.ok && outcome.result) {
+          const words = outcome.result.reply.split(/(\s+)/);
+          for (let i = 0; i < words.length; i += 6) {
+            if (controller.signal.aborted) break;
+            writeEvent('delta', { token: words.slice(i, i + 6).join('') });
+          }
+          runtimeStats.aiRequestsSucceeded += 1;
+          selfHealingEngine.resolveOpenIncidentsForCategory('ai', 'Failover AI completed request.');
+          writeEvent('done', { reply: outcome.result.reply, assistant: 'FACEPOI Campus AI', mode });
+          res.end();
+          return;
+        }
+        throw primaryErr;
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        runtimeStats.aiRequestsFailed += 1;
+        writeEvent('error', {
+          error: 'FACEPOI Campus AI is temporarily unavailable. Your conversation history is preserved and all other campus features remain online.',
+        });
+      }
+      if (!res.writableEnded) res.end();
+    } finally {
+      slot.release();
+    }
+  });
+
+  app.get('/api/ai/conversations/:uid', (req, res) => {
+    const uid = req.params.uid;
+    return res.json({ ok: true, conversations: socialStore.listAiConversations(uid) });
+  });
+
+  app.post('/api/ai/conversations', (req, res) => {
+    const conv = req.body;
+    if (!conv || typeof conv.id !== 'string' || typeof conv.ownerId !== 'string') {
+      return res.status(400).json({ error: 'Invalid AI conversation payload.' });
+    }
+    const saved = socialStore.upsertAiConversation(conv);
+    return res.json({ ok: true, conversation: saved });
+  });
+
+  app.delete('/api/ai/conversations/:convId', (req, res) => {
+    const ownerId = String(req.query.ownerId || req.body?.ownerId || '').trim();
+    if (!ownerId) return res.status(400).json({ error: 'ownerId required.' });
+    const deleted = socialStore.deleteAiConversation(req.params.convId, ownerId);
+    return res.json({ ok: deleted });
+  });
+
+  // =========================================================================
+  // Dual-Layer Real-Time Social Sync (Stories, Posts, Drafts, Messages)
+  // =========================================================================
+  // --- Stories ---
+  app.get('/api/social/stories', (req, res) => {
+    const universityId = req.query.universityId ? String(req.query.universityId) : undefined;
+    return res.json({ ok: true, stories: socialStore.listActiveStories(universityId) });
+  });
+
+  app.post('/api/social/stories', (req, res) => {
+    const body = req.body;
+    if (!body?.authorId || !body?.caption || !body?.universityId) {
+      return res.status(400).json({ error: 'authorId, universityId, and caption are required.' });
+    }
+    const nowIso = new Date().toISOString();
+    const story = socialStore.upsertStory({
+      id: body.id || `story_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      authorId: String(body.authorId),
+      authorName: String(body.authorName || 'Student'),
+      authorHandle: body.authorHandle ? String(body.authorHandle) : undefined,
+      authorAvatar: body.authorAvatar ? String(body.authorAvatar) : undefined,
+      universityId: String(body.universityId),
+      caption: String(body.caption).slice(0, 600),
+      mediaDataUrl: body.mediaDataUrl,
+      mediaUrl: body.mediaUrl,
+      mediaType: body.mediaType || (body.mediaUrl || body.mediaDataUrl ? 'image' : 'text'),
+      accentTheme: body.accentTheme || 'blue',
+      visibility: body.visibility || 'public',
+      viewerIds: Array.isArray(body.viewerIds) ? body.viewerIds : [],
+      viewsCount: Number(body.viewsCount || 0),
+      reactions: body.reactions || {},
+      repliesCount: Number(body.repliesCount || 0),
+      createdAt: body.createdAt || nowIso,
+      expiresAt: body.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    });
+    realtimeGateway.broadcastAll({ type: 'story_update', action: 'upsert', story });
+    return res.status(201).json({ ok: true, story });
+  });
+
+  app.post('/api/social/stories/:id/view', (req, res) => {
+    const viewerId = String(req.body?.viewerId || '').trim();
+    if (!viewerId) return res.status(400).json({ error: 'viewerId required.' });
+    const story = socialStore.recordStoryView(req.params.id, viewerId);
+    if (!story) return res.status(404).json({ error: 'Story not found.' });
+    realtimeGateway.broadcastAll({ type: 'story_update', action: 'upsert', story });
+    return res.json({ ok: true, story });
+  });
+
+  app.post('/api/social/stories/:id/react', (req, res) => {
+    const uid = String(req.body?.uid || '').trim();
+    const emoji = String(req.body?.emoji || '').trim();
+    if (!uid || !emoji) return res.status(400).json({ error: 'uid and emoji required.' });
+    const story = socialStore.reactToStory(req.params.id, emoji, uid);
+    if (!story) return res.status(404).json({ error: 'Story not found.' });
+    realtimeGateway.broadcastAll({ type: 'story_update', action: 'upsert', story });
+    return res.json({ ok: true, story });
+  });
+
+  app.post('/api/social/stories/:id/reply', (req, res) => {
+    const story = socialStore.incrementStoryReplies(req.params.id);
+    if (!story) return res.status(404).json({ error: 'Story not found.' });
+    realtimeGateway.broadcastAll({ type: 'story_update', action: 'upsert', story });
+    return res.json({ ok: true, story });
+  });
+
+  app.delete('/api/social/stories/:id', (req, res) => {
+    const uid = String(req.query.uid || req.body?.uid || '').trim();
+    const isAdminFlag = req.query.isAdmin === 'true' || req.body?.isAdmin === true;
+    const ok = socialStore.deleteStory(req.params.id, uid, isAdminFlag);
+    if (ok) realtimeGateway.broadcastAll({ type: 'story_update', action: 'delete', storyId: req.params.id });
+    return res.json({ ok });
+  });
+
+  // --- Posts & Drafts ---
+  app.get('/api/social/posts', (_req, res) => {
+    return res.json({ ok: true, posts: socialStore.listPosts() });
+  });
+
+  app.post('/api/social/posts', (req, res) => {
+    const body = req.body;
+    if (!body?.authorId || !body?.universityId) {
+      return res.status(400).json({ error: 'authorId and universityId are required.' });
+    }
+    const post = socialStore.upsertPost({
+      ...body,
+      id: body.id || `post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: body.createdAt || new Date().toISOString(),
+    });
+    realtimeGateway.broadcastAll({ type: 'post_update', action: 'upsert', post });
+    return res.status(201).json({ ok: true, post });
+  });
+
+  app.patch('/api/social/posts/:id', (req, res) => {
+    const uid = String(req.body?.uid || req.body?.authorId || '').trim();
+    const isAdminFlag = req.body?.isAdmin === true;
+    const patch = { ...req.body };
+    delete patch.uid;
+    delete patch.isAdmin;
+    const post = socialStore.updatePost(req.params.id, uid, patch, isAdminFlag);
+    if (!post) return res.status(404).json({ error: 'Post not found or permission denied.' });
+    realtimeGateway.broadcastAll({ type: 'post_update', action: 'upsert', post });
+    return res.json({ ok: true, post });
+  });
+
+  app.post('/api/social/posts/:id/vote', (req, res) => {
+    const uid = String(req.body?.uid || '').trim();
+    const optionId = String(req.body?.optionId || '').trim();
+    if (!uid || !optionId) return res.status(400).json({ error: 'uid and optionId required.' });
+    const post = socialStore.votePostPoll(req.params.id, optionId, uid);
+    if (!post) return res.status(404).json({ error: 'Poll post not found.' });
+    realtimeGateway.broadcastAll({ type: 'post_update', action: 'upsert', post });
+    return res.json({ ok: true, post });
+  });
+
+  app.post('/api/social/posts/:id/action', (req, res) => {
+    const uid = String(req.body?.uid || '').trim();
+    const action = req.body?.action as 'like' | 'repost' | 'bookmark';
+    if (!uid || !['like', 'repost', 'bookmark'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid post action.' });
+    }
+    const post = socialStore.togglePostAction(req.params.id, uid, action);
+    if (!post) return res.status(404).json({ error: 'Post not found.' });
+    realtimeGateway.broadcastAll({ type: 'post_update', action: 'upsert', post });
+    return res.json({ ok: true, post });
+  });
+
+  app.get('/api/social/posts/:id/comments', (req, res) => {
+    return res.json({ ok: true, comments: socialStore.getPostComments(req.params.id) });
+  });
+
+  app.post('/api/social/posts/:id/comments', (req, res) => {
+    const c = req.body;
+    if (!c?.authorId || !c?.body) return res.status(400).json({ error: 'authorId and body required.' });
+    const comment = {
+      id: c.id || `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      authorId: String(c.authorId),
+      authorName: String(c.authorName || 'Student'),
+      authorHandle: c.authorHandle,
+      authorAvatar: c.authorAvatar,
+      universityShortName: String(c.universityShortName || 'CAMPUS'),
+      body: String(c.body),
+      verified: Boolean(c.verified),
+      createdAt: c.createdAt || new Date().toISOString(),
+    };
+    const comments = socialStore.addPostComment(req.params.id, comment);
+    realtimeGateway.broadcastAll({ type: 'post_comment', postId: req.params.id, comment, commentsCount: comments.length });
+    return res.status(201).json({ ok: true, comment, comments });
+  });
+
+  app.delete('/api/social/posts/:id', (req, res) => {
+    const uid = String(req.query.uid || req.body?.uid || '').trim();
+    const isAdminFlag = req.query.isAdmin === 'true' || req.body?.isAdmin === true;
+    const ok = socialStore.deletePost(req.params.id, uid, isAdminFlag);
+    if (ok) realtimeGateway.broadcastAll({ type: 'post_update', action: 'delete', postId: req.params.id });
+    return res.json({ ok });
+  });
+
+  app.get('/api/social/drafts/:uid', (req, res) => {
+    return res.json({ ok: true, drafts: socialStore.listDrafts(req.params.uid) });
+  });
+
+  app.post('/api/social/drafts', (req, res) => {
+    const d = req.body;
+    if (!d?.ownerId || !d?.universityId) return res.status(400).json({ error: 'ownerId and universityId required.' });
+    const draft = socialStore.saveDraft({
+      ...d,
+      id: d.id || `draft_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      updatedAt: new Date().toISOString(),
+    });
+    return res.json({ ok: true, draft });
+  });
+
+  app.delete('/api/social/drafts/:id', (req, res) => {
+    const uid = String(req.query.uid || req.body?.uid || '').trim();
+    const ok = socialStore.deleteDraft(req.params.id, uid);
+    return res.json({ ok });
+  });
+
+  // --- Threads & Messages ---
+  app.get('/api/social/threads/:uid', (req, res) => {
+    return res.json({ ok: true, threads: socialStore.listThreadsForUser(req.params.uid) });
+  });
+
+  app.post('/api/social/threads', (req, res) => {
+    const t = req.body;
+    if (!t?.title || !Array.isArray(t.participantIds) || t.participantIds.length === 0) {
+      return res.status(400).json({ error: 'title and participantIds required.' });
+    }
+    const thread = socialStore.upsertThread({
+      id: t.id || `thr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      participantIds: t.participantIds,
+      title: String(t.title),
+      subtitle: t.subtitle,
+      universityId: String(t.universityId || 'aau-ekpoma'),
+      isGroup: Boolean(t.isGroup),
+      lastMessage: t.lastMessage || 'Conversation started',
+      lastMessageSenderId: t.lastMessageSenderId,
+      unreadCounts: t.unreadCounts || {},
+      archivedBy: t.archivedBy || [],
+      mutedBy: t.mutedBy || [],
+      blockedBy: t.blockedBy || [],
+      pinnedMessageIds: t.pinnedMessageIds || [],
+      updatedAt: t.updatedAt || new Date().toISOString(),
+    });
+    realtimeGateway.broadcastToUsers(thread.participantIds, { type: 'thread_update', thread });
+    return res.status(201).json({ ok: true, thread });
+  });
+
+  app.patch('/api/social/threads/:id', (req, res) => {
+    const { uid, archive, mute, block, title } = req.body || {};
+    if (!uid) return res.status(400).json({ error: 'uid required.' });
+    const thread = socialStore.updateThreadMeta(req.params.id, String(uid), (curr) => {
+      const toggleArr = (arr: string[] | undefined, flag: boolean | undefined) => {
+        if (typeof flag !== 'boolean') return arr || [];
+        const set = new Set(arr || []);
+        if (flag) set.add(String(uid));
+        else set.delete(String(uid));
+        return Array.from(set);
+      };
+      return {
+        ...curr,
+        ...(typeof title === 'string' && title.trim() ? { title: title.trim() } : {}),
+        archivedBy: toggleArr(curr.archivedBy, archive),
+        mutedBy: toggleArr(curr.mutedBy, mute),
+        blockedBy: toggleArr(curr.blockedBy, block),
+      };
+    });
+    if (!thread) return res.status(404).json({ error: 'Thread not found.' });
+    realtimeGateway.broadcastToUsers(thread.participantIds, { type: 'thread_update', thread });
+    return res.json({ ok: true, thread });
+  });
+
+  app.post('/api/social/threads/:id/read', (req, res) => {
+    const uid = String(req.body?.uid || '').trim();
+    if (!uid) return res.status(400).json({ error: 'uid required.' });
+    const thread = socialStore.markThreadRead(req.params.id, uid);
+    if (!thread) return res.status(404).json({ error: 'Thread not found.' });
+    realtimeGateway.broadcastToUsers(thread.participantIds, { type: 'thread_update', thread });
+    return res.json({ ok: true, thread });
+  });
+
+  app.post('/api/social/threads/:id/messages', (req, res) => {
+    const m = req.body;
+    if (!m?.senderId || (!m?.body && !m?.mediaUrl && !m?.mediaDataUrl)) {
+      return res.status(400).json({ error: 'senderId and message content required.' });
+    }
+    const out = socialStore.sendMessage(req.params.id, {
+      id: m.id || `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      senderId: String(m.senderId),
+      senderName: String(m.senderName || 'Student'),
+      senderAvatar: m.senderAvatar,
+      body: String(m.body || ''),
+      mediaDataUrl: m.mediaDataUrl,
+      mediaUrl: m.mediaUrl,
+      mediaType: m.mediaType,
+      fileName: m.fileName,
+      mimeType: m.mimeType,
+      durationSec: m.durationSec,
+      replyTo: m.replyTo,
+      forwardedFrom: m.forwardedFrom,
+      createdAt: m.createdAt || new Date().toISOString(),
+    });
+    if (!out) return res.status(404).json({ error: 'Thread not found or not a participant.' });
+    realtimeGateway.broadcastToUsers(out.thread.participantIds, {
+      type: 'chat_message',
+      threadId: req.params.id,
+      thread: out.thread,
+      message: out.message,
+    });
+    return res.status(201).json({ ok: true, ...out });
+  });
+
+  app.patch('/api/social/threads/:id/messages/:msgId', (req, res) => {
+    const uid = String(req.body?.uid || '').trim();
+    const nextBody = String(req.body?.body || '').trim();
+    if (!uid || !nextBody) return res.status(400).json({ error: 'uid and body required.' });
+    const msg = socialStore.editMessage(req.params.id, req.params.msgId, uid, nextBody);
+    if (!msg) return res.status(404).json({ error: 'Message not editable.' });
+    const threads = socialStore.listThreadsForUser(uid);
+    const thread = threads.find((t) => t.id === req.params.id);
+    if (thread) {
+      realtimeGateway.broadcastToUsers(thread.participantIds, {
+        type: 'chat_message_update',
+        threadId: req.params.id,
+        message: msg,
+        thread,
+      });
+    }
+    return res.json({ ok: true, message: msg });
+  });
+
+  app.delete('/api/social/threads/:id/messages/:msgId', async (req, res) => {
+    let uid = String(req.query.uid || req.body?.uid || '').trim();
+    if (req.headers.authorization) {
+      const authCheck = await verifyFirebaseUserBearer(req.headers.authorization);
+      if (authCheck.ok) {
+        uid = authCheck.user.uid;
+      }
+    }
+    const scope = (req.query.scope || req.body?.scope) === 'everyone' ? 'everyone' : 'me';
+    if (!uid) return res.status(400).json({ error: 'uid required.' });
+
+    const delRes = socialStore.deleteMessage(req.params.id, req.params.msgId, uid, scope);
+    if (!delRes) {
+      return res.status(403).json({ error: 'Message deletion unauthorized, expired, or message not found.' });
+    }
+
+    const { message: msg, mediaKeyToDelete } = delRes;
+
+    // Permanent attachment cleanup when media is no longer referenced anywhere
+    if (mediaKeyToDelete) {
+      if (!socialStore.isAttachmentReferencedElsewhere(mediaKeyToDelete, req.params.msgId)) {
+        const cleanKey = mediaKeyToDelete.replace(/^\/api\/media\//, '');
+        objectStore.deleteObject(cleanKey);
+        console.log('[Media Cleanup] Permanently deleted unreferenced message attachment:', cleanKey);
+      }
+    }
+
+    // Broadcast deletion event to all affected participants across nodes
+    const threads = socialStore.listThreadsForUser(uid);
+    const thread = threads.find((t) => t.id === req.params.id);
+    if (thread) {
+      const targets = scope === 'everyone' ? thread.participantIds : [uid];
+      realtimeGateway.broadcastToUsers(targets, {
+        type: 'chat_message_delete',
+        threadId: req.params.id,
+        messageId: req.params.msgId,
+        scope,
+        message: msg,
+        thread,
+        deletedBy: uid,
+        ts: Date.now(),
+      });
+    }
+    return res.json({ ok: true, message: msg, scope });
+  });
+
+  app.post('/api/social/threads/:id/messages/:msgId/react', (req, res) => {
+    const uid = String(req.body?.uid || '').trim();
+    const emoji = String(req.body?.emoji || '').trim();
+    if (!uid || !emoji) return res.status(400).json({ error: 'uid and emoji required.' });
+    const msg = socialStore.reactToMessage(req.params.id, req.params.msgId, uid, emoji);
+    if (!msg) return res.status(404).json({ error: 'Message not found.' });
+    const thread = socialStore.listThreadsForUser(uid).find((t) => t.id === req.params.id);
+    if (thread) {
+      realtimeGateway.broadcastToUsers(thread.participantIds, {
+        type: 'chat_message_update',
+        threadId: req.params.id,
+        message: msg,
+        thread,
+      });
+    }
+    return res.json({ ok: true, message: msg });
+  });
+
+  app.post('/api/social/threads/:id/messages/:msgId/pin', (req, res) => {
+    const uid = String(req.body?.uid || '').trim();
+    if (!uid) return res.status(400).json({ error: 'uid required.' });
+    const out = socialStore.togglePinMessage(req.params.id, req.params.msgId, uid);
+    if (!out) return res.status(404).json({ error: 'Message not found.' });
+    realtimeGateway.broadcastToUsers(out.thread.participantIds, {
+      type: 'chat_message_update',
+      threadId: req.params.id,
+      message: out.message,
+      thread: out.thread,
+    });
+    return res.json({ ok: true, ...out });
+  });
+
+  // =========================================================================
+  // Phase 7: Real Capacity Engineering, Distributed Infrastructure & Load Testing
+  // =========================================================================
+  const buildLiveOverview = () => {
+    const effectiveEnv = getEffectiveEnv();
+    const counts = studentStore.getCounts();
+    return buildCapacityOverview({
+      effectiveEnv,
+      storage: objectStore.getCapacitySnapshot(effectiveEnv),
+      database: partitionedDb.getSnapshot(),
+      realtime: realtimeGateway.getSnapshot(effectiveEnv),
+      gateway: apiGateway.getMetricsSnapshot(),
+      engine,
+      registeredLocalProfiles: counts.registeredProfiles,
+      verifiedStudents: counts.verifiedStudents,
+      lastLoadTestReport: loadTestManager.getStatus().lastReport,
+      firestoreDatabaseId: FIRESTORE_DATABASE_ID,
+    });
+  };
+
+  app.get('/api/capacity/overview', requireAdmin, (_req, res) => {
+    res.json(buildLiveOverview());
+  });
+
+  app.get('/api/capacity/report', requireAdmin, (_req, res) => {
+    const overview = buildLiveOverview();
+    res.json({
+      overview,
+      report: generateFinalCapacityReport(overview),
+    });
+  });
+
+  app.post('/api/capacity/backup', requireAdmin, (_req, res) => {
+    const backup = partitionedDb.createVerifiedBackup();
+    const verification = partitionedDb.verifyBackupIntegrity(backup.backupId);
+    res.json({
+      ok: backup.integrityVerified && verification.ok,
+      backup,
+      verification,
+      database: partitionedDb.getSnapshot(),
+    });
+  });
+
+  // =========================================================================
+  // Admin-Only Self-Healing, High-Availability & Verified Restore Control Plane
+  // =========================================================================
+  app.get('/api/admin/resilience/overview', requireAdmin, (_req, res) => {
+    const counts = studentStore.getCounts();
+    const lastReport = loadTestManager.getStatus().lastReport;
+    res.json(
+      selfHealingEngine.getAdminOverview({
+        engine,
+        storage: objectStore,
+        database: partitionedDb,
+        realtime: realtimeGateway,
+        gateway: apiGateway,
+        effectiveEnv: getEffectiveEnv(),
+        registeredProfiles: counts.registeredProfiles,
+        verifiedConcurrentUsers: lastReport ? lastReport.maxPassedConcurrency : 0,
+      })
+    );
+  });
+
+  app.post('/api/admin/resilience/recover', requireAdmin, async (_req, res) => {
+    const t0 = performance.now();
+    try {
+      const cycle = await runBackgroundRecoveryCycle(engine, runLiveProbe, { maxProbes: 12 });
+      const recoveredIds = Array.from(new Set([...(cycle.renewedIds || []), ...(cycle.restoredIds || [])]));
+      selfHealingEngine.markRecoveryCycle(performance.now() - t0, recoveredIds);
+      const counts = studentStore.getCounts();
+      const lastReport = loadTestManager.getStatus().lastReport;
+      return res.json({
+        ok: true,
+        cycle,
+        overview: selfHealingEngine.getAdminOverview({
+          engine,
+          storage: objectStore,
+          database: partitionedDb,
+          realtime: realtimeGateway,
+          gateway: apiGateway,
+          effectiveEnv: getEffectiveEnv(),
+          registeredProfiles: counts.registeredProfiles,
+          verifiedConcurrentUsers: lastReport ? lastReport.maxPassedConcurrency : 0,
+        }),
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Recovery cycle failed.' });
+    }
+  });
+
+  app.post('/api/admin/resilience/self-test', requireAdmin, (_req, res) => {
+    const report = selfHealingEngine.runResilienceSelfTest({
+      engine,
+      database: partitionedDb,
+      storage: objectStore,
+    });
+    res.json({ ok: report.allPassed, report });
+  });
+
+  app.get('/api/admin/resilience/backups', requireAdmin, (_req, res) => {
+    res.json({ ok: true, backups: partitionedDb.listBackups() });
+  });
+
+  app.post('/api/admin/resilience/backup', requireAdmin, (_req, res) => {
+    const backup = partitionedDb.createVerifiedBackup();
+    const verification = partitionedDb.verifyBackupIntegrity(backup.backupId);
+    selfHealingEngine.recordIncident({
+      service: 'database',
+      category: 'database',
+      severity: backup.integrityVerified && verification.ok ? 'info' : 'critical',
+      status: backup.integrityVerified && verification.ok ? 'resolved' : 'open',
+      summary: `Backup ${backup.backupId} created (${backup.shardsCount} shards, ${Math.round(backup.totalBytes / 1024)} KB, verified=${verification.ok}).`,
+      ...(backup.integrityVerified && verification.ok ? { resolvedAt: new Date().toISOString(), recoveryDurationMs: 0 } : {}),
+    });
+    res.json({ ok: backup.integrityVerified && verification.ok, backup, verification, backups: partitionedDb.listBackups() });
+  });
+
+  app.post('/api/admin/resilience/backup/:id/test-restore', requireAdmin, (req, res) => {
+    const result = partitionedDb.testRestoreBackup(req.params.id);
+    selfHealingEngine.recordIncident({
+      service: 'database',
+      category: 'database',
+      severity: result.ok ? 'info' : 'critical',
+      status: result.ok ? 'resolved' : 'open',
+      summary: result.ok
+        ? `Backup restore dry-run ${result.backupId} passed (${result.restoredShards} shards, ${result.totalRowsVerified} rows in ${result.restoreDurationMs}ms).`
+        : `Backup restore dry-run ${result.backupId} failed: ${result.failedChecks.join('; ')}`,
+      ...(result.ok ? { resolvedAt: new Date().toISOString(), recoveryDurationMs: result.restoreDurationMs } : {}),
+    });
+    res.json(result);
+  });
+
+  app.post('/api/capacity/storage/verify', requireAdmin, (_req, res) => {
+    const result = objectStore.verifyAllStoredObjects();
+    res.json({
+      ok: result.failed === 0,
+      result,
+      storage: objectStore.getCapacitySnapshot(getEffectiveEnv()),
+    });
+  });
+
+  app.get('/api/capacity/storage/objects', requireAdmin, (_req, res) => {
+    res.json({
+      objects: objectStore.listObjects(50),
+      storage: objectStore.getCapacitySnapshot(getEffectiveEnv()),
+    });
+  });
+
+  const PutStorageObjectSchema = z.object({
+    key: z.string().trim().min(1).max(200),
+    contentBase64: z.string().max(6_000_000),
+    contentType: z.string().trim().max(100).optional().default('application/octet-stream'),
+  });
+
+  app.post('/api/capacity/storage/object', requireAdmin, (req, res) => {
+    const parsed = PutStorageObjectSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid object upload payload.' });
+    }
+    try {
+      const buf = Buffer.from(parsed.data.contentBase64, 'base64');
+      if (buf.length > 4 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Object exceeds 4 MB safety limit.' });
+      }
+      const meta = objectStore.putObject(parsed.data.key, buf, parsed.data.contentType);
+      const integrity = objectStore.verifyIntegrity(meta.key);
+      return res.status(201).json({ ok: integrity.ok, meta, integrity });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Object write failed.' });
+    }
+  });
+
+  app.get('/api/capacity/loadtest/status', requireAdmin, (_req, res) => {
+    res.json(loadTestManager.getStatus());
+  });
+
+  app.post('/api/capacity/loadtest/run', requireAdmin, async (req, res) => {
+    if (loadTestManager.getStatus().running) {
+      return res.status(409).json({ error: 'Progressive load test is already in progress.' });
+    }
+    const maxStageRaw = Number(req.body?.maxStageConcurrency ?? 100_000);
+    const maxStageConcurrency = Number.isFinite(maxStageRaw)
+      ? Math.max(100, Math.min(100_000, maxStageRaw))
+      : 100_000;
+    try {
+      const report = await loadTestManager.runProgressiveSuite({
+        baseUrl: `http://127.0.0.1:${PORT}`,
+        maxStageConcurrency,
+        sampleTelemetry: () => {
+          const snap = apiGateway.getMetricsSnapshot();
+          return { cpuPct: snap.cpuUtilizationPct, memoryRssMb: snap.memoryRssMb };
+        },
+        cleanupSandbox: () => ({
+          deletedObjects: objectStore.cleanupSandbox(),
+          deletedDbRows: partitionedDb.cleanupSandboxRows(),
+          deletedNotifications: notificationEngine.cleanupSandboxNotifications(),
+        }),
+      });
+      const overview = buildLiveOverview();
+      return res.json({
+        ok: true,
+        report,
+        finalReport: generateFinalCapacityReport(overview),
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Load test run failed.' });
+    }
+  });
+
+  // Strict sandbox-isolated load-test execution endpoint (gated by active ephemeral per-run token)
+  const SandboxExecSchema = z.object({
+    op: z.enum([
+      'register',
+      'login',
+      'post_create',
+      'photo_upload',
+      'message_send',
+      'notification_dispatch',
+      'search_query',
+      'db_read_write',
+    ]),
+    vuId: z.string().min(1).max(64),
+    universityId: z.string().min(1).max(40),
+    seq: z.number().int().min(0),
+  });
+
+  app.post('/api/loadtest/sandbox/exec', (req, res) => {
+    const token = typeof req.headers['x-loadtest-token'] === 'string' ? req.headers['x-loadtest-token'] : '';
+    if (!loadTestManager.isValidRunToken(token)) {
+      return res.status(403).json({ error: 'Unauthorized or expired load-test sandbox execution token.' });
+    }
+    const parsed = SandboxExecSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid sandbox request payload.' });
+    }
+    const { op, vuId, universityId, seq } = parsed.data;
+    const payloadHash = createHash('sha256').update(`${op}:${vuId}:${seq}`).digest('hex').slice(0, 16);
+
+    if (op === 'photo_upload') {
+      const objMeta = objectStore.putSandboxObject(`${vuId}_${seq}`, Buffer.from(`sandbox:${vuId}:${seq}`));
+      const dbRes = partitionedDb.executeSandboxOp({ id: `${vuId}_${op}`, universityId, opType: op, payloadHash });
+      return res.json({ ok: true, op, shardId: dbRes.shardId, bytes: objMeta.sizeBytes });
+    }
+
+    if (op === 'notification_dispatch') {
+      const notif = notificationEngine.dispatchNotification({
+        recipientId: `loadtest_sandbox_${vuId}`,
+        eventType: 'system_general',
+        title: 'Load Test Sandbox Notification',
+        body: `Sandbox op ${seq}`,
+        targetUniversityId: universityId,
+      });
+      return res.json({ ok: notif.ok, op });
+    }
+
+    if (op === 'search_query') {
+      const { value: cachedProfiles } = apiGateway.getCachedOrCompute('public_profiles_list', 10_000, () =>
+        studentStore.getAllPublicProfiles()
+      );
+      const qRes = partitionedDb.querySearchPartition(universityId, 'student', 10);
+      return res.json({ ok: true, op, shardId: qRes.shardId, hits: qRes.rows.length, cachedProfiles: cachedProfiles.length });
+    }
+
+    if (op === 'login') {
+      const { value: cachedProfiles, hit } = apiGateway.getCachedOrCompute('public_profiles_list', 10_000, () =>
+        studentStore.getAllPublicProfiles()
+      );
+      const dbRes = partitionedDb.executeSandboxOp({ id: `${vuId}_login`, universityId, opType: op, payloadHash });
+      return res.json({ ok: true, op, cacheHit: hit, shardId: dbRes.shardId, directorySize: cachedProfiles.length });
+    }
+
+    const dbRes = partitionedDb.executeSandboxOp({
+      id: `${vuId}_${op}_${seq % 256}`,
+      universityId,
+      opType: op,
+      payloadHash,
+    });
+    return res.json({ ok: true, op, shardId: dbRes.shardId, readHits: dbRes.readHits });
+  });
+
+  // Catch-all for any unmatched /api/* routes to guarantee JSON response and prevent HTML fallthrough
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({ ok: false, error: `API endpoint not found: ${req.method} ${req.originalUrl}` });
+  });
+
+  // Global Express JSON error handling middleware
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error(`[Server Error] ${req.method} ${req.originalUrl}:`, err);
+    if (res.headersSent) return;
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Internal server error' });
+  });
+
   if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1325,7 +3263,27 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.maxConnections = 25_000;
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    if (!realtimeGateway.handleUpgrade(req, socket, head)) {
+      socket.destroy();
+    }
+  });
+
+  const connTimer = setInterval(() => {
+    httpServer.getConnections((err, count) => {
+      if (!err) {
+        apiGateway.setActiveTcpConnections(count);
+      }
+    });
+  }, 2000);
+  connTimer.unref();
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`FACEPOI CAMPUS server listening on http://localhost:${PORT}`);
     // Run honest live probes against credentialed external adapters after startup (non-blocking)
     setTimeout(() => {
@@ -1333,9 +3291,15 @@ async function startServer() {
     }, 400);
     // Periodically evaluate quota renewals & failure cooldown recovery (runs independent of browser tabs)
     const renewalTimer = setInterval(() => {
-      runBackgroundRecoveryCycle(engine, runLiveProbe, { maxProbes: 8 }).catch(() => {
-        engine.checkRenewals();
-      });
+      const t0 = performance.now();
+      runBackgroundRecoveryCycle(engine, runLiveProbe, { maxProbes: 8 })
+        .then((cycle) => {
+          const recovered = Array.from(new Set([...(cycle.renewedIds || []), ...(cycle.restoredIds || [])]));
+          selfHealingEngine.markRecoveryCycle(performance.now() - t0, recovered);
+        })
+        .catch(() => {
+          engine.checkRenewals();
+        });
     }, 90_000);
     renewalTimer.unref();
   });

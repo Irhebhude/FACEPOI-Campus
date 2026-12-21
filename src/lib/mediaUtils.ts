@@ -3,6 +3,8 @@
  * Small compressed WebP/JPEG images (<= ~240 KB) persist cleanly in Firestore.
  * Large video/audio/PDF files require external object storage (R2 / B2).
  */
+export { computeCropRect } from './socialUtils';
+
 export async function computeSha256(input: string | ArrayBuffer): Promise<string> {
   const bytes =
     typeof input === 'string' ? new TextEncoder().encode(input) : new Uint8Array(input);
@@ -87,3 +89,68 @@ export function formatTimestampIso(value: unknown): string {
   if (typeof value === 'string') return value;
   return new Date().toISOString();
 }
+
+export function readFileAsDataUrl(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadMediaFile(options: {
+  file: Blob;
+  fileName: string;
+  mimeType: string;
+  folder: 'posts' | 'stories' | 'messages' | 'avatars' | 'covers' | 'ai';
+  ownerId?: string;
+  onProgress?: (pct: number) => void;
+}): Promise<{
+  ok: boolean;
+  url: string;
+  key: string;
+  checksumSha256: string;
+  sizeBytes: number;
+  mimeType: string;
+}> {
+  options.onProgress?.(10);
+  const dataUrl = await readFileAsDataUrl(options.file);
+  options.onProgress?.(35);
+
+  const payload = JSON.stringify({
+    fileName: options.fileName,
+    mimeType: options.mimeType,
+    base64: dataUrl,
+    folder: options.folder,
+    ownerId: options.ownerId,
+  });
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/media/upload', true);
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        const pct = 35 + Math.round((ev.loaded / ev.total) * 60);
+        options.onProgress?.(Math.min(95, pct));
+      }
+    };
+    xhr.onload = () => {
+      options.onProgress?.(100);
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.url) {
+          resolve(parsed);
+        } else {
+          reject(new Error(parsed.error || 'Media upload failed.'));
+        }
+      } catch {
+        reject(new Error('Invalid upload response from server.'));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading media.'));
+    xhr.send(payload);
+  });
+}
+

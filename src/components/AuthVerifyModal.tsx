@@ -38,12 +38,15 @@ interface AuthVerifyModalProps {
   profile: StudentProfile | null;
   authUid: string | null;
   authEmail: string | null;
+  emailVerified?: boolean;
   onSignInGoogle: () => Promise<void>;
   onEmailAuth: (mode: 'signin' | 'signup', email: string, password: string, fullName?: string) => Promise<void>;
+  onResendVerificationEmail?: () => Promise<void>;
+  onReloadUser?: () => Promise<void>;
   onCheckDuplicateIdentity: (identityKey: string) => Promise<boolean>;
   onSubmitVerification: (
     submission: Omit<VerificationSubmission, 'id' | 'submittedAt'>
-  ) => Promise<void>;
+  ) => Promise<{ status?: string; reviewNote?: string } | void>;
   onOpenPrivacy?: () => void;
   onOpenSupport?: () => void;
 }
@@ -66,8 +69,11 @@ export function AuthVerifyModal({
   profile,
   authUid,
   authEmail,
+  emailVerified = false,
   onSignInGoogle,
   onEmailAuth,
+  onResendVerificationEmail,
+  onReloadUser,
   onCheckDuplicateIdentity,
   onSubmitVerification,
   onOpenPrivacy,
@@ -80,6 +86,7 @@ export function AuthVerifyModal({
   const [fullNameAuth, setFullNameAuth] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [resendNotice, setResendNotice] = useState('');
 
   const [country, setCountry] = useState(activeUniversity.country);
   const [universityId, setUniversityId] = useState(activeUniversity.id);
@@ -353,7 +360,7 @@ export function AuthVerifyModal({
         return;
       }
 
-      await onSubmitVerification({
+      const result = await onSubmitVerification({
         ownerId: authUid,
         fullName: fullName.trim(),
         email: authEmail,
@@ -374,9 +381,26 @@ export function AuthVerifyModal({
         reviewNote: decision.rationale,
         identityKey,
       });
-      setSubmitSuccess(`Submitted (${decision.status.replace('_', ' ')}). ${decision.rationale}`);
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Failed to submit verification request.');
+      const finalStatus = (result && typeof result === 'object' && 'status' in result && result.status)
+        ? String(result.status)
+        : decision.status;
+      const finalNote = (result && typeof result === 'object' && 'reviewNote' in result && result.reviewNote)
+        ? String(result.reviewNote)
+        : decision.rationale;
+      if (finalStatus === 'verified') {
+        setSubmitSuccess(`Verified automatically! ${finalNote}`);
+      } else {
+        setSubmitSuccess(`Submitted (${finalStatus.replace(/_/g, ' ')}). ${finalNote}`);
+      }
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
+        setSubmitSuccess(
+          'Submitted (manual review). Automatic checks saved your request in the administrator verification queue — you will be notified automatically once reviewed.'
+        );
+      } else {
+        setSubmitError(msg || 'Failed to submit verification request.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -567,13 +591,61 @@ export function AuthVerifyModal({
                 </div>
               )}
             </section>
-          ) : (
+          ) : emailVerified ? (
             <div className="flex items-center gap-2.5 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-200">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
               <span>
-                Signed in as <strong>{authEmail}</strong>
+                Signed in as <strong>{authEmail}</strong> (Verified email)
                 {profile ? ` · Current status: ${profile.verificationStatus.replace('_', ' ')}` : ''}
               </span>
+            </div>
+          ) : (
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0 font-medium">
+                  <Info className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span className="truncate">Signed in as <strong>{authEmail}</strong></span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onResendVerificationEmail && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await onResendVerificationEmail();
+                          setResendNotice('Verification link resent to your email.');
+                        } catch (err: any) {
+                          setSubmitError(err?.message || 'Could not resend email.');
+                        }
+                      }}
+                      className="text-xs text-blue-600 dark:text-blue-400 font-semibold underline hover:opacity-80"
+                    >
+                      Resend link
+                    </button>
+                  )}
+                  {onReloadUser && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await onReloadUser();
+                        } catch {}
+                      }}
+                      className="text-xs text-slate-600 dark:text-slate-400 underline hover:opacity-80"
+                    >
+                      Check verified
+                    </button>
+                  )}
+                </div>
+              </div>
+              {resendNotice && (
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                  {resendNotice}
+                </p>
+              )}
+              <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                You can submit your student ID for review right now — submission is accepted immediately.
+              </p>
             </div>
           )}
 

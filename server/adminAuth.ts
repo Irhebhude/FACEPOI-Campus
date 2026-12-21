@@ -57,17 +57,19 @@ function base64UrlDecode(segment: string): Buffer {
   return Buffer.from(padded, 'base64');
 }
 
-export interface VerifiedAdminUser {
+export interface VerifiedFirebaseUser {
   uid: string;
   email: string;
   emailVerified: boolean;
 }
 
-export async function verifyFirebaseAdminBearer(
+export type VerifiedAdminUser = VerifiedFirebaseUser;
+
+export async function verifyFirebaseUserBearer(
   authHeader: string | undefined
-): Promise<{ ok: true; user: VerifiedAdminUser } | { ok: false; status: 401 | 403; error: string }> {
+): Promise<{ ok: true; user: VerifiedFirebaseUser } | { ok: false; status: 401 | 403; error: string }> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return { ok: false, status: 401, error: 'Administrator sign-in required.' };
+    return { ok: false, status: 401, error: 'Authentication required.' };
   }
   const token = authHeader.slice('Bearer '.length).trim();
   const parts = token.split('.');
@@ -137,12 +139,28 @@ export async function verifyFirebaseAdminBearer(
 
   const email = (payload.email || '').trim().toLowerCase();
   const emailVerified = payload.email_verified === true;
-  if (!emailVerified || !(AUTHORIZED_ADMIN_EMAILS as readonly string[]).includes(email)) {
-    return { ok: false, status: 403, error: 'Restricted to authorized FACEPOI CAMPUS administrators.' };
-  }
-
   return {
     ok: true,
     user: { uid: payload.sub, email, emailVerified },
   };
+}
+
+export async function verifyFirebaseAdminBearer(
+  authHeader: string | undefined
+): Promise<{ ok: true; user: VerifiedAdminUser } | { ok: false; status: 401 | 403; error: string }> {
+  const verified = await verifyFirebaseUserBearer(authHeader);
+  if (!verified.ok) {
+    return {
+      ok: false,
+      status: verified.status,
+      error: verified.status === 401 && verified.error === 'Authentication required.'
+        ? 'Administrator sign-in required.'
+        : verified.error,
+    };
+  }
+  const { email, emailVerified } = verified.user;
+  if (!emailVerified || !(AUTHORIZED_ADMIN_EMAILS as readonly string[]).includes(email)) {
+    return { ok: false, status: 403, error: 'Restricted to authorized FACEPOI CAMPUS administrators.' };
+  }
+  return { ok: true, user: verified.user };
 }

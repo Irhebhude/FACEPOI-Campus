@@ -1,15 +1,19 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   BadgeCheck,
+  BarChart2,
   Bookmark,
   BookOpen,
   Building2,
   Check,
+  ChevronRight,
   Flag,
   Globe,
   Image as ImageIcon,
-  Lightbulb,
+  Lock,
+  MapPin,
   MessageCircle,
+  Pencil,
   Plus,
   Repeat2,
   Send,
@@ -23,12 +27,26 @@ import type {
   CampusPost,
   CampusStory,
   PostComment,
+  PostMediaItem,
+  PublicProfileCard,
   StudentProfile,
   UniversityRecord,
 } from '../lib/types';
-import { compressImageToDataUrl, formatRelativeTime } from '../lib/mediaUtils';
+import { formatRelativeTime } from '../lib/mediaUtils';
+import { FounderBadge } from './FounderBadge';
+import { isFounderOwnerAccount } from '../lib/founderUtils';
+import { filterVisibleStories, getPollResults } from '../lib/socialUtils';
 import { SafeImage } from './SafeImage';
+import { ImageLightbox } from './ImageLightbox';
 import { MEDIA_ASSETS } from '../data/seedData';
+import {
+  STORY_BG,
+  StoryCreatorModal,
+  StoryViewerModal,
+  type CreateStoryPayload,
+} from './StoriesView';
+import { PresenceAvatar } from './PresenceAvatar';
+import { PRESENCE_DOT_COLORS, type ResolvedPresenceView } from '../lib/presenceUtils';
 
 interface FeedViewProps {
   activeUniversity: UniversityRecord;
@@ -43,38 +61,29 @@ interface FeedViewProps {
   authUid: string | null;
   profile: StudentProfile | null;
   isAdmin: boolean;
+  publicProfiles: PublicProfileCard[];
   onOpenVerify: () => void;
-  onCreatePost: (payload: {
-    body: string;
-    category: CampusPost['category'];
-    visibility: 'public' | 'campus_only';
-    mediaDataUrl?: string;
-    mediaType?: 'image';
-    mediaChecksum?: string;
-  }) => Promise<void>;
+  onOpenFullComposer: (presetCategory?: CampusPost['category'], editingPost?: CampusPost | null) => void;
+  onOpenStoriesDashboard: () => void;
   onDeletePost: (postId: string) => Promise<void>;
   onToggleLike: (post: CampusPost) => Promise<void>;
   onToggleRepost: (post: CampusPost) => Promise<void>;
   onToggleBookmark: (post: CampusPost) => Promise<void>;
+  onVotePoll: (post: CampusPost, optionId: string) => Promise<void>;
   onAddComment: (post: CampusPost, body: string) => Promise<void>;
-  onCreateStory: (payload: {
-    caption: string;
-    accentTheme: CampusStory['accentTheme'];
-    mediaDataUrl?: string;
-  }) => Promise<void>;
+  onCreateStory: (payload: CreateStoryPayload) => Promise<void>;
+  onViewStory: (storyId: string) => void;
+  onReactStory: (story: CampusStory, emoji: string) => Promise<void>;
+  onReplyStory: (story: CampusStory, replyText: string) => Promise<void>;
+  onDeleteStory: (storyId: string) => Promise<void>;
   onReportPost: (post: CampusPost, reason: string) => Promise<void>;
-  openComposerSignal?: number;
-  onComposerSignalHandled?: () => void;
+  followedUserIds?: string[];
+  onToggleFollowAuthor?: (authorId: string, authorName: string) => Promise<void>;
+  onSharePost?: (post: CampusPost) => void;
+  presenceMap?: Record<string, ResolvedPresenceView>;
 }
 
 type ReactionKey = 'like' | 'love' | 'insightful' | 'celebrate';
-
-const STORY_BG: Record<CampusStory['accentTheme'], string> = {
-  navy: 'from-[#07152E] via-[#0F2752] to-[#1E3A8A]',
-  blue: 'from-[#1877F2] via-[#1D4ED8] to-[#0284C7]',
-  cyan: 'from-[#0369A1] via-[#0284C7] to-[#06B6D4]',
-  violet: 'from-[#6D28D9] via-[#7C3AED] to-[#1877F2]',
-};
 
 const CATEGORY_TABS: { id: 'all' | CampusPost['category']; label: string }[] = [
   { id: 'all', label: 'All' },
@@ -112,68 +121,48 @@ export function FeedView({
   authUid,
   profile,
   isAdmin,
+  publicProfiles,
   onOpenVerify,
-  onCreatePost,
+  onOpenFullComposer,
+  onOpenStoriesDashboard,
   onDeletePost,
   onToggleLike,
   onToggleRepost,
   onToggleBookmark,
+  onVotePoll,
   onAddComment,
   onCreateStory,
+  onViewStory,
+  onReactStory,
+  onReplyStory,
+  onDeleteStory,
   onReportPost,
-  openComposerSignal = 0,
-  onComposerSignalHandled,
+  followedUserIds = [],
+  onToggleFollowAuthor,
+  onSharePost,
+  presenceMap = {},
 }: FeedViewProps) {
-  const [composerOpen, setComposerOpen] = useState(false);
-  const [composerBody, setComposerBody] = useState('');
-  const [category, setCategory] = useState<CampusPost['category']>('campus');
-  const [mediaDataUrl, setMediaDataUrl] = useState<string | undefined>();
-  const [mediaChecksum, setMediaChecksum] = useState<string | undefined>();
-  const [posting, setPosting] = useState(false);
-  const [postError, setPostError] = useState('');
-
   const [categoryFilter, setCategoryFilter] = useState<'all' | CampusPost['category']>('all');
   const [hashtagFilter, setHashtagFilter] = useState<string | null>(null);
   const [commentDraft, setCommentDraft] = useState('');
   const [commentSubmitting, setCommentSubmitting] = useState(false);
 
-  const [storyModalOpen, setStoryModalOpen] = useState(false);
-  const [storyCaption, setStoryCaption] = useState('');
-  const [storyTheme, setStoryTheme] = useState<CampusStory['accentTheme']>('blue');
-  const [storyImage, setStoryImage] = useState<string | undefined>();
-  const [storyPosting, setStoryPosting] = useState(false);
-  const [viewingStory, setViewingStory] = useState<CampusStory | null>(null);
+  const [storyCreatorOpen, setStoryCreatorOpen] = useState(false);
+  const [viewingStoryId, setViewingStoryId] = useState<string | null>(null);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [reportingPost, setReportingPost] = useState<CampusPost | null>(null);
   const [reportReason, setReportReason] = useState('');
   const [reactionPickerPostId, setReactionPickerPostId] = useState<string | null>(null);
   const [localReactions, setLocalReactions] = useState<Record<string, ReactionKey>>({});
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const pendingPhotoPickRef = useRef(false);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
 
   const firstName = (profile?.fullName || '').trim().split(/\s+/)[0] || '';
+  const profileAvatar = profile?.avatarUrl || profile?.avatarDataUrl;
 
-  // Allow mobile bottom tab "Create" to open the composer directly
-  useEffect(() => {
-    if (openComposerSignal > 0) {
-      if (authUid) {
-        setComposerOpen(true);
-      } else {
-        onOpenVerify();
-      }
-      onComposerSignalHandled?.();
-    }
-  }, [openComposerSignal, authUid, onOpenVerify, onComposerSignalHandled]);
-
-  // Close overlays with Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setComposerOpen(false);
-        setStoryModalOpen(false);
-        setViewingStory(null);
         setReportingPost(null);
         setReactionPickerPostId(null);
       }
@@ -182,117 +171,33 @@ export function FeedView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Trigger file picker when opening composer via Photo shortcut
-  useEffect(() => {
-    if (composerOpen && pendingPhotoPickRef.current) {
-      pendingPhotoPickRef.current = false;
-      setTimeout(() => fileInputRef.current?.click(), 80);
-    }
-  }, [composerOpen]);
-
   const scopedPosts =
     scope === 'global'
-      ? posts
+      ? posts.filter((p) => p.visibility !== 'campus_only' || p.universityId === activeUniversity.id)
       : posts.filter((p) => p.universityId === activeUniversity.id);
 
   const filteredPosts = scopedPosts.filter((p) => {
     if (categoryFilter !== 'all' && p.category !== categoryFilter) return false;
     if (hashtagFilter) {
       const normalized = hashtagFilter.toLowerCase();
-      const hasTag = (p.hashtags || []).some((t) =>
-        (t.startsWith('#') ? t : `#${t}`).toLowerCase() === normalized
+      const allTags = [...(p.hashtags || []), ...(p.tags || [])];
+      const hasTag = allTags.some(
+        (t) => (t.startsWith('#') ? t : `#${t}`).toLowerCase() === normalized
       );
       if (!hasTag) return false;
     }
     return true;
   });
 
-  const visibleStories =
-    scope === 'global'
-      ? stories
-      : stories.filter((s) => s.universityId === activeUniversity.id);
-
-  const openComposerWithPreset = (presetCategory: CampusPost['category'], pickPhoto = false) => {
-    if (!authUid) {
-      onOpenVerify();
-      return;
-    }
-    setCategory(presetCategory);
-    setPostError('');
-    pendingPhotoPickRef.current = pickPhoto;
-    setComposerOpen(true);
-  };
-
-  const handleImagePick = async (e: ChangeEvent<HTMLInputElement>, target: 'post' | 'story') => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setPostError('');
-    try {
-      const compressed = await compressImageToDataUrl(file, 960, 220_000);
-      if (target === 'post') {
-        setMediaDataUrl(compressed.dataUrl);
-        setMediaChecksum(compressed.checksum);
-      } else {
-        setStoryImage(compressed.dataUrl);
-      }
-    } catch (err) {
-      setPostError(err instanceof Error ? err.message : 'Image compression failed.');
-    }
-  };
-
-  const handleSubmitPost = async (e: FormEvent) => {
-    e.preventDefault();
-    setPostError('');
-    if (!authUid) {
-      onOpenVerify();
-      return;
-    }
-    if (composerBody.trim().length < 2) {
-      setPostError('Write something to share with your campus.');
-      return;
-    }
-    setPosting(true);
-    try {
-      await onCreatePost({
-        body: composerBody.trim(),
-        category,
-        visibility: scope === 'campus' ? 'campus_only' : 'public',
-        mediaDataUrl,
-        mediaType: mediaDataUrl ? 'image' : undefined,
-        mediaChecksum,
-      });
-      setComposerBody('');
-      setMediaDataUrl(undefined);
-      setMediaChecksum(undefined);
-      setComposerOpen(false);
-    } catch (err) {
-      setPostError(err instanceof Error ? err.message : 'Could not publish post.');
-    } finally {
-      setPosting(false);
-    }
-  };
-
-  const handleSubmitStory = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!authUid) {
-      onOpenVerify();
-      return;
-    }
-    if (!storyCaption.trim()) return;
-    setStoryPosting(true);
-    try {
-      await onCreateStory({
-        caption: storyCaption.trim(),
-        accentTheme: storyTheme,
-        mediaDataUrl: storyImage,
-      });
-      setStoryCaption('');
-      setStoryImage(undefined);
-      setStoryModalOpen(false);
-    } finally {
-      setStoryPosting(false);
-    }
-  };
+  const visibleStories = useMemo(
+    () =>
+      filterVisibleStories(stories, {
+        activeUniversityId: activeUniversity.id,
+        scope,
+        viewerUid: authUid,
+      }),
+    [stories, activeUniversity.id, scope, authUid]
+  );
 
   const handleReactionSelect = async (post: CampusPost, reaction: ReactionKey) => {
     setReactionPickerPostId(null);
@@ -314,19 +219,31 @@ export function FeedView({
       setCopiedId(post.id);
       setTimeout(() => setCopiedId(null), 1800);
     }
+    onSharePost?.(post);
+  };
+
+  const resolveAuthorAvatar = (authorId: string, embeddedAvatar?: string) => {
+    if (embeddedAvatar) return embeddedAvatar;
+    if (authorId === profile?.ownerId && profileAvatar) return profileAvatar;
+    const card = publicProfiles.find((p) => p.ownerId === authorId);
+    return card?.avatarUrl || card?.avatarDataUrl;
   };
 
   return (
     <div className="space-y-4">
-      {/* Facebook-style Composer Entry Card */}
+      {/* Full-Screen Composer Entry Card */}
       <section className="fb-card rounded-2xl p-3.5 sm:p-4 space-y-3">
         <div className="flex items-center gap-2.5 sm:gap-3">
-          <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white flex items-center justify-center font-bold text-xs shrink-0 select-none">
-            {getInitials(profile?.fullName)}
+          <div className="w-10 h-10 rounded-full overflow-hidden bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white flex items-center justify-center font-bold text-xs shrink-0 select-none">
+            {profileAvatar ? (
+              <SafeImage src={profileAvatar} alt={profile?.fullName || 'Avatar'} className="w-full h-full object-cover" />
+            ) : (
+              getInitials(profile?.fullName)
+            )}
           </div>
           <button
             type="button"
-            onClick={() => openComposerWithPreset('campus', false)}
+            onClick={() => (authUid ? onOpenFullComposer('campus', null) : onOpenVerify())}
             className="flex-1 h-10 px-4 rounded-full bg-[#F0F2F5] dark:bg-[#1C2638] hover:bg-slate-200/80 dark:hover:bg-[#253249] text-left text-sm text-slate-500 dark:text-slate-300 transition-colors truncate"
           >
             {authUid
@@ -338,24 +255,24 @@ export function FeedView({
         <div className="border-t border-slate-100 dark:border-slate-800/80 pt-2 grid grid-cols-3 gap-1">
           <button
             type="button"
-            onClick={() => openComposerWithPreset('campus', true)}
-            className="h-9 rounded-xl hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] inline-flex items-center justify-center gap-2 text-xs sm:text-[13px] font-semibold text-slate-600 dark:text-slate-300 transition-colors"
+            onClick={() => (authUid ? onOpenFullComposer('campus', null) : onOpenVerify())}
+            className="h-9 rounded-xl hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] inline-flex items-center justify-center gap-2 text-xs sm:text-[13px] font-semibold text-slate-600 dark:text-slate-300 transition-colors whitespace-nowrap"
           >
             <ImageIcon className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Photo</span>
+            <span>Photo / Video</span>
           </button>
           <button
             type="button"
-            onClick={() => openComposerWithPreset('academic', false)}
-            className="h-9 rounded-xl hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] inline-flex items-center justify-center gap-2 text-xs sm:text-[13px] font-semibold text-slate-600 dark:text-slate-300 transition-colors"
+            onClick={() => (authUid ? onOpenFullComposer('academic', null) : onOpenVerify())}
+            className="h-9 rounded-xl hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] inline-flex items-center justify-center gap-2 text-xs sm:text-[13px] font-semibold text-slate-600 dark:text-slate-300 transition-colors whitespace-nowrap"
           >
             <BookOpen className="w-4 h-4 text-[#1877F2] shrink-0" />
             <span className="truncate">Study Note</span>
           </button>
           <button
             type="button"
-            onClick={() => (authUid ? setStoryModalOpen(true) : onOpenVerify())}
-            className="h-9 rounded-xl hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] inline-flex items-center justify-center gap-2 text-xs sm:text-[13px] font-semibold text-slate-600 dark:text-slate-300 transition-colors"
+            onClick={() => (authUid ? setStoryCreatorOpen(true) : onOpenVerify())}
+            className="h-9 rounded-xl hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] inline-flex items-center justify-center gap-2 text-xs sm:text-[13px] font-semibold text-slate-600 dark:text-slate-300 transition-colors whitespace-nowrap"
           >
             <Sparkles className="w-4 h-4 text-amber-500 shrink-0" />
             <span>Story</span>
@@ -363,87 +280,131 @@ export function FeedView({
         </div>
       </section>
 
-      {/* Portrait Stories Tray (Facebook / Reels Proportions) */}
-      <section aria-label="Campus stories" className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-0.5">
-        {/* Create Story Card */}
-        <button
-          type="button"
-          onClick={() => (authUid ? setStoryModalOpen(true) : onOpenVerify())}
-          className="group relative shrink-0 w-[112px] h-[196px] rounded-2xl overflow-hidden fb-card flex flex-col text-left focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
-        >
-          <div className="relative h-[142px] w-full gradient-campus-hero overflow-hidden">
-            {!lowBandwidth && (
-              <img
-                src={MEDIA_ASSETS.heroCampus}
-                alt={activeUniversity.shortName}
-                className="w-full h-full object-cover opacity-70 group-hover:scale-105 transition-transform duration-300"
-              />
-            )}
-            <div className="absolute inset-0 bg-gradient-to-t from-[#07152E]/60 to-transparent" />
-            <div className="absolute top-2.5 left-2.5 w-8 h-8 rounded-full bg-[#1877F2] ring-2 ring-white text-white text-[11px] font-bold flex items-center justify-center">
-              {getInitials(profile?.fullName)}
-            </div>
-          </div>
-          <div className="relative flex-1 bg-white dark:bg-[#141C2B] flex items-end justify-center pb-2.5 px-2">
-            <span className="absolute -top-4 left-1/2 -translate-x-1/2 w-8 h-8 rounded-full bg-[#1877F2] text-white border-[3px] border-white dark:border-[#141C2B] flex items-center justify-center shadow-sm group-hover:bg-[#166FE5] transition-colors">
-              <Plus className="w-4 h-4 stroke-[2.5]" />
-            </span>
-            <span className="text-[12px] font-semibold text-slate-900 dark:text-white leading-tight">
-              Create story
-            </span>
-          </div>
-        </button>
-
-        {/* Live Student Stories */}
-        {visibleStories.map((story) => (
+      {/* Portrait Stories Tray at Top of Home Feed */}
+      <section aria-label="Campus stories" className="space-y-2">
+        <div className="flex items-center justify-between px-1">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Campus Stories ({visibleStories.length})
+          </h2>
           <button
-            key={story.id}
             type="button"
-            onClick={() => setViewingStory(story)}
-            className="group relative shrink-0 w-[112px] h-[196px] rounded-2xl overflow-hidden bg-slate-900 border border-slate-200/70 dark:border-slate-800 shadow-sm text-left focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+            onClick={onOpenStoriesDashboard}
+            className="text-xs font-semibold text-[#1877F2] hover:underline inline-flex items-center gap-0.5 whitespace-nowrap shrink-0"
           >
-            {story.mediaDataUrl && !lowBandwidth ? (
-              <img
-                src={story.mediaDataUrl}
-                alt={story.authorName}
-                className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-              />
-            ) : (
-              <div className={`absolute inset-0 bg-gradient-to-br ${STORY_BG[story.accentTheme]}`} />
-            )}
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-slate-950/20 to-slate-950/30" />
-            <div className="relative z-10 h-full p-2.5 flex flex-col justify-between">
-              <div className="w-9 h-9 rounded-full p-[2px] story-ring-gradient">
-                <div className="w-full h-full rounded-full bg-[#07152E] text-white text-[10px] font-bold flex items-center justify-center border border-slate-900">
-                  {getInitials(story.authorName)}
-                </div>
-              </div>
-              <div className="space-y-0.5">
-                {!story.mediaDataUrl && (
-                  <p className="text-[11px] text-white/90 leading-snug line-clamp-3 mb-1">
-                    {story.caption}
-                  </p>
+            <span>Stories Dashboard</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-0.5">
+          {/* Create Story Card */}
+          <button
+            type="button"
+            onClick={() => (authUid ? setStoryCreatorOpen(true) : onOpenVerify())}
+            className="group relative shrink-0 w-[112px] h-[196px] rounded-2xl overflow-hidden fb-card flex flex-col text-left focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+          >
+            <div className="relative h-[142px] w-full gradient-campus-hero overflow-hidden">
+              {!lowBandwidth && (
+                <img
+                  src={profileAvatar || MEDIA_ASSETS.heroCampus}
+                  alt={activeUniversity.shortName}
+                  className="w-full h-full object-cover opacity-75 group-hover:scale-105 transition-transform duration-300"
+                />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-[#07152E]/60 to-transparent" />
+              <div className="absolute top-2.5 left-2.5 w-8 h-8 rounded-full overflow-hidden bg-[#1877F2] ring-2 ring-white text-white text-[11px] font-bold flex items-center justify-center">
+                {profileAvatar ? (
+                  <SafeImage src={profileAvatar} alt="You" className="w-full h-full object-cover" />
+                ) : (
+                  getInitials(profile?.fullName)
                 )}
-                <p className="text-[12px] font-semibold text-white leading-tight truncate">
-                  {story.authorName.split(' ')[0]}
-                </p>
               </div>
+            </div>
+            <div className="relative flex-1 bg-white dark:bg-[#141C2B] flex items-end justify-center pb-2.5 px-2">
+              <span className="absolute -top-4 left-1/2 -translate-x-1/2 w-8 h-8 rounded-full bg-[#1877F2] text-white border-[3px] border-white dark:border-[#141C2B] flex items-center justify-center shadow-sm group-hover:bg-[#166FE5] transition-colors">
+                <Plus className="w-4 h-4 stroke-[2.5]" />
+              </span>
+              <span className="text-[12px] font-semibold text-slate-900 dark:text-white leading-tight">
+                Create story
+              </span>
             </div>
           </button>
-        ))}
 
-        {/* Honest Empty Invite Card when no live stories exist */}
-        {visibleStories.length === 0 && (
-          <div className="flex-1 min-w-[200px] h-[196px] rounded-2xl border border-dashed border-slate-300 dark:border-slate-700/80 bg-white/60 dark:bg-[#141C2B]/60 px-5 flex flex-col items-center justify-center text-center gap-2">
-            <Sparkles className="w-5 h-5 text-[#1877F2]" />
-            <p className="text-[13px] font-semibold text-slate-800 dark:text-slate-100">
-              Share a 24h campus moment
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-[210px]">
-              No live stories on {activeUniversity.shortName} right now. Yours will appear here instantly.
-            </p>
-          </div>
-        )}
+          {/* Live Student Stories */}
+          {visibleStories.map((story) => {
+            const mediaSrc = story.mediaUrl || story.mediaDataUrl;
+            const isVideo = story.mediaType === 'video' && Boolean(mediaSrc);
+            const authorAvatar = resolveAuthorAvatar(story.authorId, story.authorAvatar);
+
+            return (
+              <button
+                key={story.id}
+                type="button"
+                onClick={() => setViewingStoryId(story.id)}
+                className="group relative shrink-0 w-[112px] h-[196px] rounded-2xl overflow-hidden bg-slate-900 border border-slate-200/70 dark:border-slate-800 shadow-sm text-left focus:outline-none focus:ring-2 focus:ring-[#1877F2]"
+              >
+                {mediaSrc && isVideo && !lowBandwidth ? (
+                  <video
+                    src={mediaSrc}
+                    muted
+                    playsInline
+                    className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  />
+                ) : mediaSrc && !lowBandwidth ? (
+                  <img
+                    src={mediaSrc}
+                    alt={story.authorName}
+                    className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  />
+                ) : (
+                  <div className={`absolute inset-0 bg-gradient-to-br ${STORY_BG[story.accentTheme || 'blue']}`} />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-slate-950/20 to-slate-950/30" />
+                <div className="relative z-10 h-full p-2.5 flex flex-col justify-between">
+                  <div className="relative w-9 h-9 rounded-full p-[2px] story-ring-gradient">
+                    <div className="w-full h-full rounded-full overflow-hidden bg-[#07152E] text-white text-[10px] font-bold flex items-center justify-center border border-slate-900">
+                      {authorAvatar ? (
+                        <SafeImage src={authorAvatar} alt={story.authorName} className="w-full h-full object-cover" />
+                      ) : (
+                        getInitials(story.authorName)
+                      )}
+                    </div>
+                    <span
+                      role="status"
+                      title={presenceMap[story.authorId]?.label || 'Status unavailable'}
+                      data-presence-status={presenceMap[story.authorId]?.status || 'hidden'}
+                      className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-slate-900 ${
+                        PRESENCE_DOT_COLORS[presenceMap[story.authorId]?.status || 'hidden']
+                      }`}
+                    />
+                  </div>
+                  <div className="space-y-0.5">
+                    {!mediaSrc && (
+                      <p className="text-[11px] text-white/90 leading-snug line-clamp-3 mb-1">
+                        {story.caption}
+                      </p>
+                    )}
+                    <p className="text-[12px] font-semibold text-white leading-tight truncate">
+                      {story.authorName.split(' ')[0]}
+                    </p>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+
+          {visibleStories.length === 0 && (
+            <div className="flex-1 min-w-[200px] h-[196px] rounded-2xl border border-dashed border-slate-300 dark:border-slate-700/80 bg-white/60 dark:bg-[#141C2B]/60 px-5 flex flex-col items-center justify-center text-center gap-2">
+              <Sparkles className="w-5 h-5 text-[#1877F2]" />
+              <p className="text-[13px] font-semibold text-slate-800 dark:text-slate-100">
+                Share a 24h campus moment
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-[210px]">
+                No live stories on {activeUniversity.shortName} right now. Yours will appear here instantly.
+              </p>
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Scope & Category Filter Bar */}
@@ -526,7 +487,7 @@ export function FeedView({
             <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
               {hashtagFilter || categoryFilter !== 'all'
                 ? 'Clear the filter to see all live posts from your campus community.'
-                : 'Start the first live conversation with notes, photos, or campus news.'}
+                : 'Start the first live conversation with notes, photos, polls, or campus news.'}
             </p>
           </div>
           <div className="flex items-center justify-center gap-2 pt-1">
@@ -544,10 +505,10 @@ export function FeedView({
             )}
             <button
               type="button"
-              onClick={() => openComposerWithPreset('campus', false)}
+              onClick={() => (authUid ? onOpenFullComposer('campus', null) : onOpenVerify())}
               className="h-9 px-4 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-semibold transition-colors"
             >
-              {authUid ? 'Write a post' : 'Sign in to post'}
+              {authUid ? 'Open Full Post Studio' : 'Sign in to post'}
             </button>
           </div>
         </div>
@@ -557,7 +518,7 @@ export function FeedView({
             const isLiked = authUid ? post.likedBy.includes(authUid) : false;
             const isReposted = authUid ? post.repostedBy.includes(authUid) : false;
             const isBookmarked = authUid ? post.bookmarkedBy.includes(authUid) : false;
-            const canDelete = Boolean(authUid && (post.authorId === authUid || isAdmin));
+            const canEditOrDelete = Boolean(authUid && (post.authorId === authUid || isAdmin));
             const expanded = activePostCommentsId === post.id;
             const comments = commentsByPost[post.id] || [];
             const activeReaction = isLiked ? localReactions[post.id] || 'like' : null;
@@ -565,43 +526,105 @@ export function FeedView({
             const hasEngagement =
               post.likesCount > 0 || post.commentsCount > 0 || post.repostsCount > 0;
 
+            const authorAvatar = resolveAuthorAvatar(post.authorId, post.authorAvatar);
+            const mediaList: PostMediaItem[] =
+              post.mediaItems && post.mediaItems.length > 0
+                ? post.mediaItems
+                : post.mediaDataUrl
+                  ? [{ url: post.mediaDataUrl, type: post.mediaType === 'video' ? 'video' : 'image' }]
+                  : [];
+
+            const pollResults = post.poll ? getPollResults(post.poll) : null;
+
             return (
               <article key={post.id} className="fb-card rounded-2xl overflow-hidden">
                 {/* Post Header */}
                 <div className="px-4 pt-3.5 pb-2.5 flex items-start justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white flex items-center justify-center font-bold text-xs shrink-0 select-none">
-                      {getInitials(post.authorName)}
-                    </div>
+                    <PresenceAvatar
+                      src={authorAvatar}
+                      name={post.authorName}
+                      sizeClass="w-10 h-10"
+                      dotSizeClass="w-3 h-3"
+                      ringClass="ring-2 ring-white dark:ring-[#141C2B]"
+                      status={presenceMap[post.authorId]?.status || 'hidden'}
+                      lastSeenAt={presenceMap[post.authorId]?.lastSeenAt}
+                      labelOverride={presenceMap[post.authorId]?.label}
+                      onClick={() =>
+                        authorAvatar && setLightboxImage({ src: authorAvatar, alt: post.authorName })
+                      }
+                    />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap leading-tight">
                         <span className="font-bold text-[14px] text-slate-900 dark:text-white truncate">
                           {post.authorName}
                         </span>
+                        {(isFounderOwnerAccount(post) ||
+                          isFounderOwnerAccount(publicProfiles.find((p) => p.ownerId === post.authorId))) && (
+                          <FounderBadge size="xs" />
+                        )}
                         {post.authorVerified && (
                           <BadgeCheck
                             className="w-4 h-4 text-[#1877F2] shrink-0"
                             aria-label="Verified student"
                           />
                         )}
+                        {(post.feeling || post.activity) && (
+                          <span className="text-xs text-slate-500 dark:text-slate-400 font-normal">
+                            is {post.feeling ? `feeling ${post.feeling}` : ''}
+                            {post.feeling && post.activity ? ' · ' : ''}
+                            {post.activity || ''}
+                          </span>
+                        )}
                       </div>
                       <p className="text-[12px] text-slate-500 dark:text-slate-400 flex items-center gap-1 flex-wrap mt-0.5 leading-tight">
                         <span>{formatRelativeTime(post.createdAt)}</span>
+                        {post.isEdited && <span className="italic">(edited)</span>}
                         <span>·</span>
                         <span className="capitalize">{post.category}</span>
-                        {post.authorFaculty ? (
+                        {post.department || post.authorFaculty ? (
                           <>
                             <span>·</span>
-                            <span className="truncate max-w-[160px]">{post.authorFaculty}</span>
+                            <span className="truncate max-w-[160px]">
+                              {post.department || post.authorFaculty}
+                            </span>
                           </>
                         ) : null}
+                        {post.location && (
+                          <>
+                            <span>·</span>
+                            <span className="inline-flex items-center gap-0.5">
+                              <MapPin className="w-3 h-3 text-rose-500" />
+                              {post.location}
+                            </span>
+                          </>
+                        )}
                         <span>·</span>
-                        <Globe className="w-3 h-3 inline shrink-0" aria-label="Public post" />
+                        {post.visibility === 'campus_only' ? (
+                          <Lock className="w-3 h-3 inline shrink-0" aria-label="Campus only post" />
+                        ) : (
+                          <Globe className="w-3 h-3 inline shrink-0" aria-label="Public post" />
+                        )}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-0.5 shrink-0">
+                    {onToggleFollowAuthor && post.authorId !== authUid && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          authUid ? onToggleFollowAuthor(post.authorId, post.authorName) : onOpenVerify()
+                        }
+                        className={`px-2.5 h-7 rounded-lg text-[11px] font-semibold mr-1 transition-colors whitespace-nowrap shrink-0 ${
+                          followedUserIds.includes(post.authorId)
+                            ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                            : 'bg-[#1877F2]/10 text-[#1877F2] hover:bg-[#1877F2]/20'
+                        }`}
+                      >
+                        {followedUserIds.includes(post.authorId) ? 'Following' : 'Follow'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => (authUid ? onToggleBookmark(post) : onOpenVerify())}
@@ -613,7 +636,18 @@ export function FeedView({
                     >
                       <Bookmark className={`w-4 h-4 ${isBookmarked ? 'fill-[#1877F2]' : ''}`} />
                     </button>
-                    {canDelete && (
+                    {canEditOrDelete && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFullComposer(post.category, post)}
+                        title="Edit post"
+                        aria-label="Edit post"
+                        className="w-8 h-8 rounded-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-[#1877F2] hover:bg-blue-50 dark:hover:bg-blue-950/30 transition-colors"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                    )}
+                    {canEditOrDelete && (
                       <button
                         type="button"
                         onClick={() => onDeletePost(post.id)}
@@ -636,14 +670,14 @@ export function FeedView({
                   </div>
                 </div>
 
-                {/* Post Body */}
+                {/* Post Body & Hashtags */}
                 <div className="px-4 pb-3 space-y-2">
                   <p className="text-[15px] text-slate-900 dark:text-slate-100 whitespace-pre-wrap leading-relaxed">
                     {post.body}
                   </p>
-                  {post.hashtags?.length > 0 && (
+                  {((post.hashtags?.length || 0) > 0 || (post.tags?.length || 0) > 0) && (
                     <div className="flex flex-wrap gap-2">
-                      {post.hashtags.map((tag) => {
+                      {Array.from(new Set([...(post.hashtags || []), ...(post.tags || [])])).map((tag) => {
                         const formatted = tag.startsWith('#') ? tag : `#${tag}`;
                         return (
                           <button
@@ -662,15 +696,96 @@ export function FeedView({
                   )}
                 </div>
 
-                {/* Edge-to-Edge Media */}
-                {post.mediaDataUrl && (
-                  <div className="bg-slate-100 dark:bg-slate-950">
-                    <SafeImage
-                      src={post.mediaDataUrl}
-                      alt={`Attachment by ${post.authorName}`}
-                      lowBandwidth={lowBandwidth}
-                      className="w-full max-h-[480px] object-cover"
+                {/* Interactive Poll Card */}
+                {post.poll && pollResults && (
+                  <div className="mx-4 mb-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-[#0F1624] border border-slate-200/80 dark:border-slate-800 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <BarChart2 className="w-4 h-4 text-[#1877F2]" />
+                        <span>{post.poll.question}</span>
+                      </p>
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        {pollResults.totalVotes} {pollResults.totalVotes === 1 ? 'vote' : 'votes'}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {pollResults.options.map((opt) => {
+                        const rawOpt = post.poll?.options.find((o) => o.id === opt.id);
+                        const isSelected = Boolean(authUid && rawOpt?.voterIds.includes(authUid));
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => (authUid ? onVotePoll(post, opt.id) : onOpenVerify())}
+                            className={`relative w-full h-9 px-3 rounded-xl border text-left overflow-hidden flex items-center justify-between text-xs font-semibold transition-colors ${
+                              isSelected
+                                ? 'border-[#1877F2] text-[#1877F2] dark:text-white'
+                                : 'border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:border-[#1877F2]/60'
+                            }`}
+                          >
+                            <div
+                              className={`absolute inset-y-0 left-0 transition-all duration-300 ${
+                                isSelected ? 'bg-[#1877F2]/20' : 'bg-slate-200/70 dark:bg-slate-800/70'
+                              }`}
+                              style={{ width: `${opt.percentage}%` }}
+                            />
+                            <span className="relative z-10 truncate pr-2 flex items-center gap-1.5">
+                              {isSelected && <Check className="w-3.5 h-3.5 text-[#1877F2]" />}
+                              {opt.text}
+                            </span>
+                            <span className="relative z-10 text-[11px] tabular-nums">{opt.percentage}%</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* GIF Attachment */}
+                {post.gifUrl && !lowBandwidth && (
+                  <div className="bg-slate-100 dark:bg-slate-950 flex justify-center">
+                    <img
+                      src={post.gifUrl}
+                      alt="GIF attachment"
+                      className="max-h-[420px] object-contain"
                     />
+                  </div>
+                )}
+
+                {/* Multi-Media Photos & Videos */}
+                {mediaList.length > 0 && (
+                  <div
+                    className={`bg-slate-100 dark:bg-slate-950 grid gap-1 ${
+                      mediaList.length === 1
+                        ? 'grid-cols-1'
+                        : 'grid-cols-2'
+                    }`}
+                  >
+                    {mediaList.map((m, idx) => (
+                      <div key={`${m.url}-${idx}`} className="overflow-hidden">
+                        {m.type === 'video' ? (
+                          <video
+                            src={m.url}
+                            controls
+                            playsInline
+                            className="w-full max-h-[460px] object-cover bg-black"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setLightboxImage({ src: m.url, alt: post.authorName })}
+                            className="w-full block focus:outline-none"
+                          >
+                            <SafeImage
+                              src={m.url}
+                              alt={m.name || `Attachment by ${post.authorName}`}
+                              lowBandwidth={lowBandwidth}
+                              className="w-full max-h-[480px] object-cover"
+                            />
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
 
@@ -708,7 +823,6 @@ export function FeedView({
 
                 {/* Action Bar */}
                 <div className="mx-3 py-1 border-t border-slate-100 dark:border-slate-800/80 grid grid-cols-4 gap-0.5 relative">
-                  {/* Like + Reaction Popover */}
                   <div
                     className="relative"
                     onMouseEnter={() => setReactionPickerPostId(post.id)}
@@ -800,27 +914,42 @@ export function FeedView({
                       </p>
                     ) : (
                       <div className="space-y-2.5">
-                        {comments.map((c) => (
-                          <div key={c.id} className="flex items-start gap-2">
-                            <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-100 text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">
-                              {getInitials(c.authorName)}
-                            </div>
-                            <div className="min-w-0">
-                              <div className="inline-block rounded-2xl bg-[#F0F2F5] dark:bg-[#1C2638] px-3 py-2 text-[13px] max-w-full">
-                                <div className="flex items-center gap-1 font-bold text-slate-900 dark:text-white text-[12px]">
-                                  <span>{c.authorName}</span>
-                                  {c.verified && <BadgeCheck className="w-3.5 h-3.5 text-[#1877F2]" />}
+                        {comments.map((c) => {
+                          const cAvatar = resolveAuthorAvatar(c.authorId, c.authorAvatar);
+                          return (
+                            <div key={c.id} className="flex items-start gap-2">
+                              <PresenceAvatar
+                                src={cAvatar}
+                                name={c.authorName}
+                                sizeClass="w-8 h-8"
+                                dotSizeClass="w-2.5 h-2.5"
+                                ringClass="ring-2 ring-slate-50 dark:ring-[#0F1624]"
+                                status={presenceMap[c.authorId]?.status || 'hidden'}
+                                lastSeenAt={presenceMap[c.authorId]?.lastSeenAt}
+                                labelOverride={presenceMap[c.authorId]?.label}
+                                className="mt-0.5"
+                              />
+                              <div className="min-w-0">
+                                <div className="inline-block rounded-2xl bg-[#F0F2F5] dark:bg-[#1C2638] px-3 py-2 text-[13px] max-w-full">
+                                  <div className="flex items-center gap-1.5 flex-wrap font-bold text-slate-900 dark:text-white text-[12px]">
+                                    <span>{c.authorName}</span>
+                                    {(isFounderOwnerAccount(c) ||
+                                      isFounderOwnerAccount(publicProfiles.find((p) => p.ownerId === c.authorId))) && (
+                                      <FounderBadge size="xs" />
+                                    )}
+                                    {c.verified && <BadgeCheck className="w-3.5 h-3.5 text-[#1877F2]" aria-label="Verified student" />}
+                                  </div>
+                                  <p className="text-slate-800 dark:text-slate-200 mt-0.5 whitespace-pre-wrap break-words">
+                                    {c.body}
+                                  </p>
                                 </div>
-                                <p className="text-slate-800 dark:text-slate-200 mt-0.5 whitespace-pre-wrap break-words">
-                                  {c.body}
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 px-2 mt-0.5">
+                                  {c.universityShortName} · {formatRelativeTime(c.createdAt)}
                                 </p>
                               </div>
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400 px-2 mt-0.5">
-                                {c.universityShortName} · {formatRelativeTime(c.createdAt)}
-                              </p>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
 
@@ -842,8 +971,12 @@ export function FeedView({
                       }}
                       className="flex items-center gap-2"
                     >
-                      <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
-                        {getInitials(profile?.fullName)}
+                      <div className="w-8 h-8 rounded-full overflow-hidden bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                        {profileAvatar ? (
+                          <SafeImage src={profileAvatar} alt="You" className="w-full h-full object-cover" />
+                        ) : (
+                          getInitials(profile?.fullName)
+                        )}
                       </div>
                       <input
                         type="text"
@@ -869,276 +1002,35 @@ export function FeedView({
         </div>
       )}
 
-      {/* Hidden reusable file input for Post photo attachments */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/jpeg,image/png,image/webp"
-        className="hidden"
-        onChange={(e) => handleImagePick(e, 'post')}
+      {/* Story Creator & Viewer Modals */}
+      <StoryCreatorModal
+        open={storyCreatorOpen}
+        onClose={() => setStoryCreatorOpen(false)}
+        activeUniversity={activeUniversity}
+        authUid={authUid}
+        onOpenVerify={onOpenVerify}
+        onCreateStory={onCreateStory}
       />
 
-      {/* Elevated Create Post Modal */}
-      {composerOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4"
-          onClick={() => setComposerOpen(false)}
-        >
-          <form
-            onSubmit={handleSubmitPost}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg fb-card rounded-2xl overflow-hidden shadow-2xl animate-panel-in"
-          >
-            <div className="relative h-12 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-center">
-              <h2 className="text-[16px] font-bold text-slate-900 dark:text-white">Create post</h2>
-              <button
-                type="button"
-                onClick={() => setComposerOpen(false)}
-                aria-label="Close composer"
-                className="absolute right-3 w-8 h-8 rounded-full bg-[#F0F2F5] dark:bg-[#1C2638] text-slate-600 dark:text-slate-300 flex items-center justify-center hover:bg-slate-200 dark:hover:bg-slate-700"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <StoryViewerModal
+        stories={visibleStories}
+        initialStoryId={viewingStoryId}
+        authUid={authUid}
+        isAdmin={isAdmin}
+        publicProfiles={publicProfiles}
+        onClose={() => setViewingStoryId(null)}
+        onViewStory={onViewStory}
+        onReactStory={onReactStory}
+        onReplyStory={onReplyStory}
+        onDeleteStory={onDeleteStory}
+      />
 
-            <div className="p-4 space-y-3">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white flex items-center justify-center font-bold text-xs shrink-0">
-                  {getInitials(profile?.fullName)}
-                </div>
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                    {profile?.fullName || 'Student'}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label="Post audience"
-                      value={scope}
-                      onChange={(e) => onScopeChange(e.target.value as 'campus' | 'global')}
-                      className="h-6 px-2 rounded-md bg-[#F0F2F5] dark:bg-[#1C2638] text-[11px] font-semibold text-slate-700 dark:text-slate-200 focus:outline-none"
-                    >
-                      <option value="campus">{activeUniversity.shortName} Campus</option>
-                      <option value="global">All Universities</option>
-                    </select>
-                    <select
-                      aria-label="Post category"
-                      value={category}
-                      onChange={(e) => setCategory(e.target.value as CampusPost['category'])}
-                      className="h-6 px-2 rounded-md bg-[#F0F2F5] dark:bg-[#1C2638] text-[11px] font-semibold text-slate-700 dark:text-slate-200 focus:outline-none"
-                    >
-                      <option value="campus">Campus Life</option>
-                      <option value="academic">Academic Note</option>
-                      <option value="discussion">Discussion</option>
-                      <option value="journalism">Student Journalism</option>
-                      {isAdmin && <option value="announcement">Official Announcement</option>}
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              <textarea
-                rows={4}
-                autoFocus
-                value={composerBody}
-                onChange={(e) => setComposerBody(e.target.value)}
-                placeholder={`What's on your mind${firstName ? `, ${firstName}` : ''}? Add #hashtags to organize discussions.`}
-                className="w-full resize-none bg-transparent text-[15px] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none leading-relaxed"
-              />
-
-              {mediaDataUrl && (
-                <div className="relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 max-h-60">
-                  <img src={mediaDataUrl} alt="Upload preview" className="w-full max-h-60 object-cover" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMediaDataUrl(undefined);
-                      setMediaChecksum(undefined);
-                    }}
-                    aria-label="Remove image"
-                    className="absolute top-2 right-2 w-7 h-7 rounded-full bg-slate-950/75 text-white flex items-center justify-center"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              )}
-
-              {postError && <p className="text-xs text-red-600 dark:text-red-400">{postError}</p>}
-
-              <div className="flex items-center justify-between px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80">
-                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  Add to your post
-                </span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    title="Attach photo"
-                    aria-label="Attach photo"
-                    className="w-9 h-9 rounded-full hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] flex items-center justify-center text-emerald-600"
-                  >
-                    <ImageIcon className="w-5 h-5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCategory('academic')}
-                    title="Mark as Academic Note"
-                    aria-label="Mark as Academic Note"
-                    className="w-9 h-9 rounded-full hover:bg-[#F0F2F5] dark:hover:bg-[#1C2638] flex items-center justify-center text-[#1877F2]"
-                  >
-                    <Lightbulb className="w-5 h-5" />
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={posting || composerBody.trim().length < 2}
-                className="w-full h-10 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-sm font-semibold transition-colors disabled:opacity-45"
-              >
-                {posting ? 'Publishing…' : 'Post'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Create Story Modal */}
-      {storyModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4"
-          onClick={() => setStoryModalOpen(false)}
-        >
-          <form
-            onSubmit={handleSubmitStory}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md fb-card rounded-2xl overflow-hidden shadow-2xl animate-panel-in"
-          >
-            <div className="relative h-12 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-center">
-              <h3 className="text-[15px] font-bold text-slate-900 dark:text-white">Create campus story</h3>
-              <button
-                type="button"
-                onClick={() => setStoryModalOpen(false)}
-                aria-label="Close story composer"
-                className="absolute right-3 w-8 h-8 rounded-full bg-[#F0F2F5] dark:bg-[#1C2638] text-slate-600 dark:text-slate-300 flex items-center justify-center"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 space-y-4">
-              {/* Live portrait preview */}
-              <div
-                className={`relative mx-auto w-44 h-64 rounded-2xl overflow-hidden bg-gradient-to-br ${STORY_BG[storyTheme]} text-white shadow-md flex items-center justify-center p-4 text-center`}
-              >
-                {storyImage && (
-                  <img
-                    src={storyImage}
-                    alt="Story preview"
-                    className="absolute inset-0 w-full h-full object-cover"
-                  />
-                )}
-                {storyImage && <div className="absolute inset-0 bg-slate-950/40" />}
-                <p className="relative z-10 text-sm font-semibold leading-snug line-clamp-5">
-                  {storyCaption.trim() || 'Your 24-hour story preview'}
-                </p>
-              </div>
-
-              <textarea
-                rows={2}
-                required
-                maxLength={240}
-                value={storyCaption}
-                onChange={(e) => setStoryCaption(e.target.value)}
-                placeholder="What is happening on campus right now?"
-                className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F0F2F5] dark:bg-[#1C2638] text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1877F2]/40"
-              />
-
-              <div className="flex items-center gap-2">
-                {(['navy', 'blue', 'cyan', 'violet'] as const).map((theme) => (
-                  <button
-                    key={theme}
-                    type="button"
-                    onClick={() => setStoryTheme(theme)}
-                    className={`w-7 h-7 rounded-full bg-gradient-to-br ${STORY_BG[theme]} ${
-                      storyTheme === theme ? 'ring-2 ring-offset-2 ring-[#1877F2]' : ''
-                    }`}
-                    aria-label={`Select ${theme} theme`}
-                  />
-                ))}
-                <label className="ml-auto cursor-pointer text-xs font-semibold text-[#1877F2] inline-flex items-center gap-1.5 hover:underline">
-                  <ImageIcon className="w-4 h-4" />
-                  <span>{storyImage ? 'Photo attached' : 'Add photo'}</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => handleImagePick(e, 'story')}
-                  />
-                </label>
-              </div>
-
-              <button
-                type="submit"
-                disabled={storyPosting || !storyCaption.trim()}
-                className="w-full h-10 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white font-semibold text-sm disabled:opacity-50"
-              >
-                {storyPosting ? 'Sharing…' : 'Share to Story (24h)'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Portrait Story Viewer */}
-      {viewingStory && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4"
-          onClick={() => setViewingStory(null)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className={`relative w-full max-w-[360px] h-[580px] max-h-[85vh] rounded-3xl overflow-hidden bg-gradient-to-br ${STORY_BG[viewingStory.accentTheme]} text-white shadow-2xl flex flex-col justify-between`}
-          >
-            {viewingStory.mediaDataUrl && (
-              <img
-                src={viewingStory.mediaDataUrl}
-                alt={viewingStory.caption}
-                className="absolute inset-0 w-full h-full object-cover"
-              />
-            )}
-            <div className="absolute inset-0 bg-gradient-to-b from-slate-950/60 via-transparent to-slate-950/80" />
-
-            <div className="relative z-10 p-4 space-y-3">
-              <div className="h-1 w-full rounded-full bg-white/30 overflow-hidden">
-                <div className="h-full bg-white animate-story-bar" />
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-full bg-[#1877F2] border border-white/60 text-white text-xs font-bold flex items-center justify-center shrink-0">
-                    {getInitials(viewingStory.authorName)}
-                  </div>
-                  <div className="min-w-0">
-                    <p className="font-bold text-sm truncate">{viewingStory.authorName}</p>
-                    <p className="text-[11px] text-white/75">{formatRelativeTime(viewingStory.createdAt)}</p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setViewingStory(null)}
-                  aria-label="Close story viewer"
-                  className="w-8 h-8 rounded-full bg-black/35 hover:bg-black/50 flex items-center justify-center"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="relative z-10 p-5">
-              <p className="text-[16px] font-medium leading-relaxed">{viewingStory.caption}</p>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Full-Size Photo Lightbox */}
+      <ImageLightbox
+        src={lightboxImage?.src || null}
+        alt={lightboxImage?.alt}
+        onClose={() => setLightboxImage(null)}
+      />
 
       {/* Report Post Modal */}
       {reportingPost && (

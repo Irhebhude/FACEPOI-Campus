@@ -22,14 +22,17 @@ export type UserRole =
   | 'student'
   | 'moderator'
   | 'university_admin'
-  | 'platform_owner';
+  | 'platform_owner'
+  | 'FOUNDER_OWNER';
 
 export type NavSection =
   | 'home'
+  | 'stories'
   | 'discover'
   | 'create'
   | 'messages'
   | 'profile'
+  | 'settings'
   | 'notifications'
   | 'academics'
   | 'marketplace'
@@ -162,8 +165,20 @@ export interface StudentProfile {
   identityKey?: string;
   verificationStatus: VerificationStatus;
   role: UserRole;
+  isFounderOwner?: boolean;
+  founderBadgeLabel?: 'FOUNDER & OWNER';
+  platformPosition?: string;
+  platformName?: string;
   bio: string;
   avatarDataUrl?: string;
+  avatarUrl?: string;
+  coverDataUrl?: string;
+  coverUrl?: string;
+  age?: number;
+  birthYear?: number;
+  birthDate?: string;
+  isOnline?: boolean;
+  lastSeenAt?: string;
   joinedDate: string;
 }
 
@@ -178,9 +193,23 @@ export interface PublicProfileCard {
   level?: string;
   studentCategory?: StudentCategory;
   admissionYear?: number;
+  matricNumber?: string;
   verificationStatus: VerificationStatus;
+  role?: UserRole;
+  isFounderOwner?: boolean;
+  founderBadgeLabel?: 'FOUNDER & OWNER';
+  platformPosition?: string;
+  platformName?: string;
   bio?: string;
   avatarDataUrl?: string;
+  avatarUrl?: string;
+  coverDataUrl?: string;
+  coverUrl?: string;
+  age?: number;
+  birthYear?: number;
+  birthDate?: string;
+  isOnline?: boolean;
+  lastSeenAt?: string;
 }
 
 export interface VerificationSubmission {
@@ -196,7 +225,7 @@ export interface VerificationSubmission {
   studentCategory?: StudentCategory;
   admissionYear?: number;
   matricNumber: string;
-  evidenceMethod: 'institutional_email' | 'student_id_document' | 'manual_review' | 'authorized_api';
+  evidenceMethod: 'institutional_email' | 'student_id_document' | 'manual_review' | 'authorized_api' | 'ai_model_validated';
   institutionalEmail?: string;
   aiAdvisoryNote?: string;
   formatValidationStatus?: FormatValidationStatus;
@@ -212,10 +241,52 @@ export interface PostComment {
   authorId: string;
   authorName: string;
   authorHandle?: string;
+  authorAvatar?: string;
   universityShortName: string;
   body: string;
   createdAt: string;
   verified: boolean;
+  authorIsFounderOwner?: boolean;
+}
+
+export interface PostMediaItem {
+  url: string;
+  type: 'image' | 'video';
+  name?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  checksum?: string;
+}
+
+export interface PostPollOption {
+  id: string;
+  text: string;
+  voterIds: string[];
+}
+
+export interface PostPoll {
+  question: string;
+  options: PostPollOption[];
+  expiresAt?: string;
+}
+
+export interface PostDraft {
+  id: string;
+  ownerId: string;
+  universityId: string;
+  category: CampusPost['category'];
+  department?: string;
+  body: string;
+  tags: string[];
+  mentions: string[];
+  feeling?: string;
+  activity?: string;
+  location?: string;
+  gifUrl?: string;
+  visibility: 'public' | 'campus_only';
+  poll?: PostPoll;
+  mediaItems?: PostMediaItem[];
+  updatedAt: string;
 }
 
 export interface CampusPost {
@@ -223,17 +294,30 @@ export interface CampusPost {
   authorId: string;
   authorName: string;
   authorHandle: string;
+  authorAvatar?: string;
   authorFaculty: string;
   authorVerified: boolean;
+  authorIsFounderOwner?: boolean;
   universityId: string;
+  department?: string;
   category: 'campus' | 'academic' | 'announcement' | 'journalism' | 'discussion';
   body: string;
   hashtags: string[];
+  tags?: string[];
+  mentions?: string[];
+  feeling?: string;
+  activity?: string;
+  location?: string;
+  gifUrl?: string;
+  poll?: PostPoll;
   mediaDataUrl?: string;
   mediaType?: 'image' | 'video' | 'audio' | 'document';
   mediaChecksum?: string;
+  mediaItems?: PostMediaItem[];
   isOfficial: boolean;
   visibility: 'public' | 'campus_only';
+  isEdited?: boolean;
+  editedAt?: string;
   likedBy: string[];
   repostedBy: string[];
   bookmarkedBy: string[];
@@ -249,10 +333,19 @@ export interface CampusStory {
   authorId: string;
   authorName: string;
   authorHandle?: string;
+  authorAvatar?: string;
+  authorIsFounderOwner?: boolean;
   universityId: string;
   caption: string;
   mediaDataUrl?: string;
+  mediaUrl?: string;
+  mediaType?: 'text' | 'image' | 'video';
   accentTheme: 'navy' | 'blue' | 'cyan' | 'violet';
+  visibility?: 'public' | 'campus_only';
+  viewerIds?: string[];
+  viewsCount?: number;
+  reactions?: Record<string, string[]>;
+  repliesCount?: number;
   createdAt: string;
   expiresAt: string;
 }
@@ -314,13 +407,36 @@ export interface CampusEventItem {
   createdAt: string;
 }
 
+export interface MessageReplyPreview {
+  messageId: string;
+  senderId: string;
+  senderName: string;
+  snippet: string;
+}
+
 export interface ChatMessage {
   id: string;
   senderId: string;
   senderName: string;
+  senderAvatar?: string;
+  senderIsFounderOwner?: boolean;
   body: string;
   mediaDataUrl?: string;
-  mediaType?: 'image' | 'audio' | 'document';
+  mediaUrl?: string;
+  mediaType?: 'image' | 'video' | 'audio' | 'document';
+  fileName?: string;
+  mimeType?: string;
+  durationSec?: number;
+  replyTo?: MessageReplyPreview;
+  forwardedFrom?: string;
+  isEdited?: boolean;
+  editedAt?: string;
+  deletedFor?: string[];
+  deletedForEveryone?: boolean;
+  reactions?: Record<string, string[]>;
+  pinnedBy?: string[];
+  deliveredTo?: string[];
+  readBy?: string[];
   createdAt: string;
 }
 
@@ -332,9 +448,77 @@ export interface ChatThread {
   universityId: string;
   isGroup: boolean;
   lastMessage?: string;
+  lastMessageSenderId?: string;
+  typingBy?: Record<string, string>;
+  unreadCounts?: Record<string, number>;
+  archivedBy?: string[];
+  mutedBy?: string[];
+  blockedBy?: string[];
+  pinnedMessageIds?: string[];
   updatedAt: string;
   messages: ChatMessage[];
 }
+
+export type NotificationCategory =
+  | 'messages'
+  | 'social'
+  | 'followers'
+  | 'security'
+  | 'campus'
+  | 'ai'
+  | 'verification'
+  | 'system';
+
+export type NotificationEventType =
+  // Messaging
+  | 'message_private'
+  | 'message_group'
+  | 'message_reply'
+  | 'message_reaction'
+  | 'message_mention'
+  | 'message_request'
+  | 'message_missed'
+  | 'group_invitation'
+  // Social activity
+  | 'post_like'
+  | 'comment_like'
+  | 'post_comment'
+  | 'comment_reply'
+  | 'post_share'
+  | 'mention'
+  | 'tag'
+  | 'story_reaction'
+  | 'shared_interaction'
+  // Profile & Followers
+  | 'new_follower'
+  | 'follow_request'
+  | 'follow_accepted'
+  | 'profile_warning'
+  | 'account_activity'
+  // Security & Account updates
+  | 'security_new_signin'
+  | 'security_unusual_signin'
+  | 'security_new_device'
+  | 'security_password_changed'
+  | 'security_email_changed'
+  | 'security_recovery'
+  | 'security_warning'
+  | 'security_admin_announcement'
+  // Campus & University updates
+  | 'campus_university_announcement'
+  | 'campus_faculty_announcement'
+  | 'campus_department_announcement'
+  | 'campus_class_update'
+  | 'campus_event'
+  | 'campus_academic'
+  | 'campus_community'
+  // FACEPOI Campus AI
+  | 'ai_task_completed'
+  | 'ai_alert'
+  | 'ai_verification_result'
+  | 'ai_system_notification'
+  // System
+  | 'system_general';
 
 export interface NotificationItem {
   id: string;
@@ -345,6 +529,83 @@ export interface NotificationItem {
   deliveryStatus: 'queued' | 'delivered' | 'failed' | 'not_configured';
   createdAt: string;
   read: boolean;
+  category?: NotificationCategory;
+  eventType?: NotificationEventType;
+  senderId?: string;
+  senderName?: string;
+  senderAvatar?: string;
+  senderHandle?: string;
+  senderIsFounderOwner?: boolean;
+  targetType?:
+    | 'post'
+    | 'comment'
+    | 'message'
+    | 'thread'
+    | 'profile'
+    | 'event'
+    | 'resource'
+    | 'listing'
+    | 'verification'
+    | 'settings'
+    | 'ai';
+  targetId?: string;
+  targetUniversityId?: string;
+  actionUrl?: string;
+  priority?: 'low' | 'normal' | 'high' | 'urgent';
+  idempotencyKey?: string;
+  metadata?: Record<string, any>;
+}
+
+export interface NotificationPreferences {
+  userId: string;
+  // Messaging
+  messages: boolean;
+  messageReactions: boolean;
+  messageMentions: boolean;
+  // Social activity
+  likes: boolean;
+  comments: boolean;
+  replies: boolean;
+  shares: boolean;
+  // Profile & Followers
+  followers: boolean;
+  followRequests: boolean;
+  mentions: boolean;
+  tags: boolean;
+  // Campus & Academic
+  campusAnnouncements: boolean;
+  academicAnnouncements: boolean;
+  campusEvents: boolean;
+  // AI Alerts
+  aiAlerts: boolean;
+  // Security Alerts (CRITICAL: cannot be disabled by user for account security)
+  securityAlerts: boolean;
+  // Delivery channels
+  inAppPopups: boolean;
+  pushNotifications: boolean;
+  emailNotifications: boolean;
+  soundEnabled: boolean;
+  vibrationEnabled: boolean;
+  // Quiet hours
+  quietHoursEnabled: boolean;
+  quietHoursStart: string; // e.g. "22:00"
+  quietHoursEnd: string; // e.g. "07:00"
+  // Privacy & Muting
+  messagePreview: 'full' | 'sender_only' | 'hidden';
+  mutedUserIds?: string[];
+  mutedThreadIds?: string[];
+  updatedAt: string;
+}
+
+export interface DeviceTokenRegistration {
+  token: string;
+  userId: string;
+  platform: 'web' | 'android' | 'ios';
+  deviceName?: string;
+  userAgent?: string;
+  registeredAt: string;
+  lastSeenAt: string;
+  active: boolean;
 }
 
 export type ProviderCategoryId =

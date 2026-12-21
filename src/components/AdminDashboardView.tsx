@@ -25,6 +25,9 @@ import type {
   VerificationSubmission,
 } from '../lib/types';
 import { UniversityDirectoryAdmin } from './UniversityDirectoryAdmin';
+import { CapacityScalabilityView } from './CapacityScalabilityView';
+import { ResilienceSelfHealingPanel } from './ResilienceSelfHealingPanel';
+import { OfficialSourcesPanel } from './OfficialSourcesPanel';
 
 interface AdminUserRow {
   ownerId: string;
@@ -153,6 +156,7 @@ export function AdminDashboardView({
     };
   } | null>(null);
   const [providerData, setProviderData] = useState<ProviderStatusApi | null>(null);
+  const [adminTab, setAdminTab] = useState<'operations' | 'capacity' | 'resilience'>('operations');
   const [failoverTestNote, setFailoverTestNote] = useState<string>('');
   const [dbTestNote, setDbTestNote] = useState<string>('');
 
@@ -339,7 +343,49 @@ export function AdminDashboardView({
         </div>
       </div>
 
-      {(failoverTestNote || dbTestNote) && (
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+        <button
+          type="button"
+          onClick={() => setAdminTab('operations')}
+          className={`h-9 px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            adminTab === 'operations'
+              ? 'bg-[#1877F2] text-white'
+              : 'bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+          }`}
+        >
+          Operations &amp; Verification Queues
+        </button>
+        <button
+          type="button"
+          onClick={() => setAdminTab('capacity')}
+          className={`h-9 px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            adminTab === 'capacity'
+              ? 'bg-[#1877F2] text-white'
+              : 'bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+          }`}
+        >
+          Real Capacity &amp; Scalability
+        </button>
+        <button
+          type="button"
+          onClick={() => setAdminTab('resilience')}
+          className={`h-9 px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            adminTab === 'resilience'
+              ? 'bg-[#1877F2] text-white'
+              : 'bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+          }`}
+        >
+          Self-Healing &amp; HA (100K)
+        </button>
+      </div>
+
+      {adminTab === 'capacity' ? (
+        <CapacityScalabilityView isAdmin={isAdmin} getAdminToken={getAdminToken} />
+      ) : adminTab === 'resilience' ? (
+        <ResilienceSelfHealingPanel isAdmin={isAdmin} getAdminToken={getAdminToken} />
+      ) : (
+        <>
+          {(failoverTestNote || dbTestNote) && (
         <div className="flex flex-wrap gap-3 text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           {failoverTestNote && <span><strong>Failover Test:</strong> {failoverTestNote}</span>}
           {dbTestNote && <span><strong>DB Continuity:</strong> {dbTestNote}</span>}
@@ -536,6 +582,9 @@ export function AdminDashboardView({
           </div>
         )}
       </section>
+
+      {/* Official Verification Sources & Authorized Roster */}
+      <OfficialSourcesPanel getAdminToken={getAdminToken} />
 
       {/* Verification Queue */}
       <section className="bg-white dark:bg-[#0F1D33] border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
@@ -779,6 +828,8 @@ export function AdminDashboardView({
           Add University
         </button>
       </form>
+        </>
+      )}
     </div>
   );
 }

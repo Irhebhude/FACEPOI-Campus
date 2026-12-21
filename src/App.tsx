@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -36,10 +36,12 @@ import {
   Bell,
   BookOpen,
   Calendar,
+  Camera,
   Compass,
   Cpu,
   FileText,
   Home,
+  Image as ImageIcon,
   LifeBuoy,
   LogOut,
   MessageSquare,
@@ -51,6 +53,7 @@ import {
   Sparkles,
   Sun,
   User as UserIcon,
+  UserCog,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -61,6 +64,13 @@ import {
   googleProvider,
   isAuthorizedAdminEmail,
 } from './lib/firebase';
+import { FounderBadge } from './components/FounderBadge';
+import {
+  FOUNDER_OWNER_ROLE,
+  formatPublicIdentitySubtitle,
+  isFounderOwnerAccount,
+  mergePublicProfileWithAuthority,
+} from './lib/founderUtils';
 import type {
   AcademicResource,
   AdminAuditLogRecord,
@@ -70,15 +80,22 @@ import type {
   ChatMessage,
   ChatThread,
   DepartmentRuleRecord,
+  DeviceTokenRegistration,
   FacultyDirectoryRecord,
   MarketplaceListing,
+  MessageReplyPreview,
   NavSection,
+  NotificationEventType,
   NotificationItem,
+  NotificationPreferences,
   PostComment,
+  PostDraft,
+  PublicProfileCard,
   ReportRecord,
   StudentProfile,
   SupportRequest,
   UniversityRecord,
+  VerificationStatus,
   VerificationSubmission,
 } from './lib/types';
 import {
@@ -87,12 +104,33 @@ import {
   INITIAL_UNIVERSITIES,
 } from './data/universities';
 import { mergeDirectoryRulesById } from './lib/verificationEngine';
+import {
+  DEFAULT_PRESENCE_PRIVACY,
+  type PresencePrivacySettings,
+  type ResolvedPresenceView,
+} from './lib/presenceUtils';
 import { MEDIA_ASSETS } from './data/seedData';
 import { formatTimestampIso } from './lib/mediaUtils';
+import {
+  canDeleteMessageForEveryone,
+  isStoryActive,
+  toggleEmojiReaction,
+  voteOnPoll,
+} from './lib/socialUtils';
+import {
+  getOrCreateClientDeviceToken,
+  isWithinQuietHours,
+  playNotificationChime,
+  registerPushServiceWorker,
+  requestAndRegisterPushToken,
+  triggerDeviceVibration,
+} from './lib/pushManager';
 import { FacepoiLogo } from './components/Logo';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthVerifyModal } from './components/AuthVerifyModal';
 import { FeedView } from './components/FeedView';
+import { CreatePostView, type CreatePostSubmitPayload } from './components/CreatePostView';
+import { StoriesDashboardView, type CreateStoryPayload } from './components/StoriesView';
 import { RightRail } from './components/RightRail';
 import { AcademicHubView } from './components/AcademicHubView';
 import { MarketplaceView } from './components/MarketplaceView';
@@ -103,6 +141,12 @@ import { ResourceManagerView } from './components/ResourceManagerView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { PrivacyPolicyView } from './components/PrivacyPolicyView';
 import { SupportView } from './components/SupportView';
+import { SettingsView } from './components/SettingsView';
+import { NotificationCenterView } from './components/NotificationCenterView';
+import { NotificationToastContainer } from './components/NotificationToastContainer';
+import { SafeImage } from './components/SafeImage';
+import { ImageCropperModal } from './components/ImageCropperModal';
+import { ImageLightbox } from './components/ImageLightbox';
 
 function getNavFromPathname(): NavSection {
   if (typeof window === 'undefined') return 'home';
@@ -152,8 +196,21 @@ export default function App() {
   const [listings, setListings] = useState<MarketplaceListing[]>([]);
   const [events, setEvents] = useState<CampusEventItem[]>([]);
   const [threads, setThreads] = useState<ChatThread[]>([]);
+  const [publicProfiles, setPublicProfiles] = useState<PublicProfileCard[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [firestoreNotifications, setFirestoreNotifications] = useState<NotificationItem[]>([]);
+  const [serverNotifications, setServerNotifications] = useState<NotificationItem[]>([]);
+  const [floatingToasts, setFloatingToasts] = useState<NotificationItem[]>([]);
+  const [notificationPreferences, setNotificationPreferences] = useState<NotificationPreferences | undefined>(
+    undefined
+  );
+  const [deviceTokens, setDeviceTokens] = useState<DeviceTokenRegistration[]>([]);
+  const [pushPermissionStatus, setPushPermissionStatus] = useState<NotificationPermission | 'unsupported'>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+    return Notification.permission;
+  });
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'profile' | 'notifications'>('profile');
+  const [followedUserIds, setFollowedUserIds] = useState<string[]>([]);
   const [verificationQueue, setVerificationQueue] = useState<VerificationSubmission[]>([]);
   const [reports, setReports] = useState<ReportRecord[]>([]);
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
@@ -166,7 +223,38 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
-  const [composerSignal, setComposerSignal] = useState(0);
+  const [editingPost, setEditingPost] = useState<CampusPost | null>(null);
+  const [createPostPresetCategory, setCreatePostPresetCategory] = useState<CampusPost['category'] | undefined>(
+    undefined
+  );
+  const [postDrafts, setPostDrafts] = useState<PostDraft[]>([]);
+  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+  const [presenceMap, setPresenceMap] = useState<Record<string, ResolvedPresenceView>>({});
+  const [presencePrivacy, setPresencePrivacy] = useState<PresencePrivacySettings>(DEFAULT_PRESENCE_PRIVACY);
+  const [typingByThread, setTypingByThread] = useState<
+    Record<string, { userId: string; senderName: string; ts: number }[]>
+  >({});
+  const presenceSessionIdRef = useRef<string>(
+    (() => {
+      if (typeof window === 'undefined') return 'srv_session';
+      try {
+        const existing = window.sessionStorage.getItem('facepoi_presence_sid');
+        if (existing) return existing;
+        const created = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        window.sessionStorage.setItem('facepoi_presence_sid', created);
+        return created;
+      } catch {
+        return `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      }
+    })()
+  );
+  const [profileCropMode, setProfileCropMode] = useState<'avatar' | 'cover' | null>(null);
+  const [profileLightbox, setProfileLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const prefsRef = useRef<NotificationPreferences | undefined>(undefined);
+  useEffect(() => {
+    prefsRef.current = notificationPreferences;
+  }, [notificationPreferences]);
 
   const navigateTo = (section: NavSection) => {
     setActiveNav(section);
@@ -275,7 +363,12 @@ export default function App() {
       if (!u) {
         setProfile(null);
         setThreads([]);
-        setNotifications([]);
+        setFirestoreNotifications([]);
+        setServerNotifications([]);
+        setFloatingToasts([]);
+        setNotificationPreferences(undefined);
+        setDeviceTokens([]);
+        setFollowedUserIds([]);
         setVerificationQueue([]);
         setReports([]);
         setSupportRequests([]);
@@ -287,39 +380,117 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Load user's private profile
+  // Load user's private profile (Firestore + resilient server fallback with Bearer auth)
   useEffect(() => {
     if (!user) return;
+    const fetchAuthedProfile = async () => {
+      const token = await user.getIdToken().catch(() => null);
+      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const r = await fetch(`/api/student/profile/${encodeURIComponent(user.uid)}`, { headers });
+      return r.json();
+    };
+    const hydrateFromServer = () => {
+      fetchAuthedProfile()
+        .then((d) => {
+          if (d?.profile) setProfile(d.profile);
+          else setProfile(null);
+        })
+        .catch(() => {});
+    };
+
     const unsub = onSnapshot(
       doc(db, 'users', user.uid),
       (snap) => {
         if (!snap.exists()) {
-          setProfile(null);
+          hydrateFromServer();
           return;
         }
         const d = snap.data();
-        setProfile({
-          ownerId: d.ownerId || user.uid,
-          fullName: d.fullName || user.displayName || 'Student',
-          handle: (d.email || 'student').split('@')[0].replace(/[^a-zA-Z0-9_.]/g, ''),
-          email: d.email || user.email || '',
-          universityId: d.universityId || 'aau-ekpoma',
-          faculty: d.faculty || '',
-          department: d.department || '',
-          level: d.level || '100L',
-          studentCategory: d.studentCategory,
-          admissionYear: typeof d.admissionYear === 'number' ? d.admissionYear : undefined,
-          matricNumber: d.matricNumber,
-          identityKey: d.identityKey,
-          verificationStatus: d.verificationStatus || 'unverified',
-          role: d.role || 'student',
-          bio: d.bio || '',
-          avatarDataUrl: d.avatarDataUrl,
-          joinedDate: formatTimestampIso(d.createdAt),
-        });
+        fetchAuthedProfile()
+          .then((srv) => {
+            const sp = srv?.profile as StudentProfile | null;
+            const resolvedFounder =
+              sp?.role === FOUNDER_OWNER_ROLE ||
+              sp?.isFounderOwner === true ||
+              d.role === FOUNDER_OWNER_ROLE ||
+              d.isFounderOwner === true;
+            setProfile({
+              ownerId: d.ownerId || user.uid,
+              fullName: sp?.fullName || d.fullName || user.displayName || 'Student',
+              handle: sp?.handle || (d.email || 'student').split('@')[0].replace(/[^a-zA-Z0-9_.]/g, ''),
+              email: d.email || user.email || '',
+              universityId: sp?.universityId || d.universityId || 'aau-ekpoma',
+              faculty: sp?.faculty || d.faculty || '',
+              department: sp?.department || d.department || '',
+              level: sp?.level || d.level || '100L',
+              studentCategory: sp?.studentCategory || d.studentCategory,
+              admissionYear:
+                typeof sp?.admissionYear === 'number'
+                  ? sp.admissionYear
+                  : typeof d.admissionYear === 'number'
+                    ? d.admissionYear
+                    : undefined,
+              matricNumber: sp?.matricNumber || d.matricNumber,
+              identityKey: sp?.identityKey || d.identityKey,
+              verificationStatus: sp?.verificationStatus || d.verificationStatus || 'unverified',
+              role: resolvedFounder ? FOUNDER_OWNER_ROLE : (sp?.role || d.role || 'student'),
+              isFounderOwner: resolvedFounder,
+              founderBadgeLabel: resolvedFounder ? 'FOUNDER & OWNER' : undefined,
+              platformPosition: resolvedFounder
+                ? sp?.platformPosition || 'Founder, Owner and Developer'
+                : undefined,
+              platformName: resolvedFounder ? sp?.platformName || 'FACEPOI CAMPUS' : undefined,
+              bio: sp?.bio !== undefined ? sp.bio : d.bio || '',
+              avatarDataUrl: sp?.avatarDataUrl !== undefined ? sp.avatarDataUrl : d.avatarDataUrl,
+              avatarUrl: sp?.avatarUrl !== undefined ? sp.avatarUrl : d.avatarUrl,
+              coverDataUrl: sp?.coverDataUrl !== undefined ? sp.coverDataUrl : d.coverDataUrl,
+              coverUrl: sp?.coverUrl !== undefined ? sp.coverUrl : d.coverUrl,
+              age: typeof sp?.age === 'number' ? sp.age : typeof d.age === 'number' ? d.age : undefined,
+              birthYear:
+                typeof sp?.birthYear === 'number'
+                  ? sp.birthYear
+                  : typeof d.birthYear === 'number'
+                    ? d.birthYear
+                    : undefined,
+              birthDate: sp?.birthDate || d.birthDate,
+              joinedDate: formatTimestampIso(d.createdAt),
+            });
+          })
+          .catch(() => {
+            const resolvedFounder = d.role === FOUNDER_OWNER_ROLE || d.isFounderOwner === true;
+            setProfile({
+              ownerId: d.ownerId || user.uid,
+              fullName: d.fullName || user.displayName || 'Student',
+              handle: (d.email || 'student').split('@')[0].replace(/[^a-zA-Z0-9_.]/g, ''),
+              email: d.email || user.email || '',
+              universityId: d.universityId || 'aau-ekpoma',
+              faculty: d.faculty || '',
+              department: d.department || '',
+              level: d.level || '100L',
+              studentCategory: d.studentCategory,
+              admissionYear: typeof d.admissionYear === 'number' ? d.admissionYear : undefined,
+              matricNumber: d.matricNumber,
+              identityKey: d.identityKey,
+              verificationStatus: d.verificationStatus || 'unverified',
+              role: resolvedFounder ? FOUNDER_OWNER_ROLE : (d.role || 'student'),
+              isFounderOwner: resolvedFounder,
+              founderBadgeLabel: resolvedFounder ? 'FOUNDER & OWNER' : undefined,
+              platformPosition: resolvedFounder ? 'Founder, Owner and Developer' : undefined,
+              platformName: resolvedFounder ? 'FACEPOI CAMPUS' : undefined,
+              bio: d.bio || '',
+              avatarDataUrl: d.avatarDataUrl,
+              avatarUrl: d.avatarUrl,
+              coverDataUrl: d.coverDataUrl,
+              coverUrl: d.coverUrl,
+              age: typeof d.age === 'number' ? d.age : undefined,
+              birthYear: typeof d.birthYear === 'number' ? d.birthYear : undefined,
+              birthDate: d.birthDate,
+              joinedDate: formatTimestampIso(d.createdAt),
+            });
+          });
       },
-      (err) => {
-        console.warn('Profile read note:', err.message);
+      () => {
+        hydrateFromServer();
       }
     );
     return () => unsub();
@@ -410,8 +581,59 @@ export default function App() {
     };
   }, [activeUniversityId, watchedUniversityId]);
 
-  // Public live collections
+  // Public live collections (Firestore + dual-layer server social sync)
   useEffect(() => {
+    const mergeServerPosts = (fsList: CampusPost[]) => {
+      fetch('/api/social/posts')
+        .then((r) => r.json())
+        .then((d) => {
+          const srvList: CampusPost[] = Array.isArray(d?.posts) ? d.posts : [];
+          const map = new Map<string, CampusPost>();
+          for (const p of fsList) map.set(p.id, p);
+          for (const p of srvList) {
+            const existing = map.get(p.id);
+            map.set(p.id, existing ? { ...existing, ...p } : p);
+          }
+          setPosts(
+            Array.from(map.values()).sort(
+              (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+            )
+          );
+        })
+        .catch(() => {
+          if (fsList.length > 0) setPosts(fsList);
+        });
+    };
+
+    const mergeServerStories = (fsStories: CampusStory[]) => {
+      fetch('/api/social/stories')
+        .then((r) => r.json())
+        .then((d) => {
+          const srvStories: CampusStory[] = Array.isArray(d?.stories) ? d.stories : [];
+          const map = new Map<string, CampusStory>();
+          for (const s of fsStories) {
+            if (isStoryActive(s)) map.set(s.id, s);
+          }
+          for (const s of srvStories) {
+            if (isStoryActive(s)) {
+              const existing = map.get(s.id);
+              map.set(s.id, existing ? { ...existing, ...s } : s);
+            }
+          }
+          setStories(
+            Array.from(map.values()).sort(
+              (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+            )
+          );
+        })
+        .catch(() => {
+          setStories(fsStories.filter((s) => isStoryActive(s)));
+        });
+    };
+
+    mergeServerPosts([]);
+    mergeServerStories([]);
+
     const unsubUnis = onSnapshot(
       query(collection(db, 'universities'), where('active', '==', true), limit(50)),
       (snap) => {
@@ -425,59 +647,77 @@ export default function App() {
     const unsubPosts = onSnapshot(
       query(collection(db, 'posts'), where('visibility', '==', 'public'), orderBy('createdAt', 'desc'), limit(40)),
       (snap) => {
-        setPosts(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              authorId: data.authorId,
-              authorName: data.authorName,
-              authorHandle: data.authorHandle || 'student',
-              authorFaculty: data.authorFaculty || '',
-              authorVerified: Boolean(data.authorVerified),
-              universityId: data.universityId,
-              category: data.category,
-              body: data.body,
-              hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
-              mediaDataUrl: data.mediaDataUrl,
-              mediaType: data.mediaType,
-              mediaChecksum: data.mediaChecksum,
-              isOfficial: Boolean(data.isOfficial),
-              visibility: data.visibility || 'public',
-              likedBy: Array.isArray(data.likedBy) ? data.likedBy : [],
-              repostedBy: Array.isArray(data.repostedBy) ? data.repostedBy : [],
-              bookmarkedBy: Array.isArray(data.bookmarkedBy) ? data.bookmarkedBy : [],
-              likesCount: Number(data.likesCount || 0),
-              commentsCount: Number(data.commentsCount || 0),
-              repostsCount: Number(data.repostsCount || 0),
-              createdAt: formatTimestampIso(data.createdAt),
-            };
-          })
-        );
+        const fsList: CampusPost[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            authorId: data.authorId,
+            authorName: data.authorName,
+            authorHandle: data.authorHandle || 'student',
+            authorAvatar: data.authorAvatar,
+            authorFaculty: data.authorFaculty || '',
+            authorVerified: Boolean(data.authorVerified),
+            universityId: data.universityId,
+            department: data.department,
+            category: data.category,
+            body: data.body,
+            hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
+            tags: Array.isArray(data.tags) ? data.tags : undefined,
+            mentions: Array.isArray(data.mentions) ? data.mentions : undefined,
+            feeling: data.feeling,
+            activity: data.activity,
+            location: data.location,
+            gifUrl: data.gifUrl,
+            poll: data.poll,
+            mediaDataUrl: data.mediaDataUrl,
+            mediaType: data.mediaType,
+            mediaChecksum: data.mediaChecksum,
+            mediaItems: Array.isArray(data.mediaItems) ? data.mediaItems : undefined,
+            isOfficial: Boolean(data.isOfficial),
+            visibility: data.visibility || 'public',
+            isEdited: Boolean(data.isEdited),
+            editedAt: data.editedAt ? formatTimestampIso(data.editedAt) : undefined,
+            likedBy: Array.isArray(data.likedBy) ? data.likedBy : [],
+            repostedBy: Array.isArray(data.repostedBy) ? data.repostedBy : [],
+            bookmarkedBy: Array.isArray(data.bookmarkedBy) ? data.bookmarkedBy : [],
+            likesCount: Number(data.likesCount || 0),
+            commentsCount: Number(data.commentsCount || 0),
+            repostsCount: Number(data.repostsCount || 0),
+            createdAt: formatTimestampIso(data.createdAt),
+          };
+        });
+        mergeServerPosts(fsList);
       },
-      (err) => console.warn('Posts listener note:', err.message)
+      () => {}
     );
 
     const unsubStories = onSnapshot(
-      query(collection(db, 'stories'), orderBy('createdAt', 'desc'), limit(25)),
+      query(collection(db, 'stories'), orderBy('createdAt', 'desc'), limit(40)),
       (snap) => {
-        setStories(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              authorId: data.authorId,
-              authorName: data.authorName,
-              authorHandle: data.authorHandle,
-              universityId: data.universityId,
-              caption: data.caption,
-              mediaDataUrl: data.mediaDataUrl,
-              accentTheme: data.accentTheme || 'blue',
-              createdAt: formatTimestampIso(data.createdAt),
-              expiresAt: formatTimestampIso(data.expiresAt),
-            };
-          })
-        );
+        const fsStories: CampusStory[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            authorId: data.authorId,
+            authorName: data.authorName,
+            authorHandle: data.authorHandle,
+            authorAvatar: data.authorAvatar,
+            universityId: data.universityId,
+            caption: data.caption,
+            mediaDataUrl: data.mediaDataUrl,
+            mediaUrl: data.mediaUrl,
+            mediaType: data.mediaType,
+            accentTheme: data.accentTheme || 'blue',
+            visibility: data.visibility || 'public',
+            viewerIds: Array.isArray(data.viewerIds) ? data.viewerIds : [],
+            viewsCount: Number(data.viewsCount || 0),
+            reactions: data.reactions || {},
+            repliesCount: Number(data.repliesCount || 0),
+            createdAt: formatTimestampIso(data.createdAt),
+            expiresAt: formatTimestampIso(data.expiresAt),
+          };
+        });
+        mergeServerStories(fsStories);
       },
       () => {}
     );
@@ -587,35 +827,88 @@ export default function App() {
     };
   }, []);
 
-  // Load threaded comments when a post is expanded
+  // Load threaded comments when a post is expanded (Firestore + server store)
   useEffect(() => {
     if (!activePostCommentsId) return;
+    fetch(`/api/social/posts/${encodeURIComponent(activePostCommentsId)}/comments`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d?.comments) && d.comments.length > 0) {
+          setCommentsByPost((prev) => ({ ...prev, [activePostCommentsId]: d.comments }));
+        }
+      })
+      .catch(() => {});
+
     const unsub = onSnapshot(
       query(collection(db, 'posts', activePostCommentsId, 'comments'), orderBy('createdAt', 'asc'), limit(50)),
       (snap) => {
-        const list: PostComment[] = snap.docs.map((d) => {
+        const fsList: PostComment[] = snap.docs.map((d) => {
           const data = d.data();
           return {
             id: d.id,
             authorId: data.authorId,
             authorName: data.authorName,
             authorHandle: data.authorHandle,
+            authorAvatar: data.authorAvatar,
             universityShortName: data.universityShortName,
             body: data.body,
             verified: Boolean(data.verified),
             createdAt: formatTimestampIso(data.createdAt),
           };
         });
-        setCommentsByPost((prev) => ({ ...prev, [activePostCommentsId]: list }));
+        setCommentsByPost((prev) => {
+          const existing = prev[activePostCommentsId] || [];
+          const map = new Map<string, PostComment>();
+          for (const c of existing) map.set(c.id, c);
+          for (const c of fsList) map.set(c.id, c);
+          return { ...prev, [activePostCommentsId]: Array.from(map.values()) };
+        });
       },
       () => {}
     );
     return () => unsub();
   }, [activePostCommentsId]);
 
-  // Authenticated private collections (threads, notifications)
+  // Authenticated private collections (threads, drafts, notifications, follows)
   useEffect(() => {
     if (!user) return;
+    const mergeServerThreads = (fsThreads: ChatThread[]) => {
+      fetch(`/api/social/threads/${encodeURIComponent(user.uid)}`)
+        .then((r) => r.json())
+        .then((d) => {
+          const srvList: ChatThread[] = Array.isArray(d?.threads) ? d.threads : [];
+          setThreads((prev) => {
+            const map = new Map<string, ChatThread>();
+            for (const ft of fsThreads) {
+              const cachedMsgs = (prev.find((p) => p.id === ft.id)?.messages || [])
+                .filter((m) => !m.deletedFor?.includes(user.uid));
+              map.set(ft.id, { ...ft, messages: cachedMsgs });
+            }
+            for (const st of srvList) {
+              const existing = map.get(st.id);
+              const mergedMsgs = (st.messages?.length ? st.messages : existing?.messages || [])
+                .filter((m: ChatMessage) => !m.deletedFor?.includes(user.uid));
+              map.set(st.id, { ...(existing || {}), ...st, messages: mergedMsgs });
+            }
+            return Array.from(map.values()).sort(
+              (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+            );
+          });
+        })
+        .catch(() => {
+          if (fsThreads.length > 0) setThreads(fsThreads);
+        });
+    };
+
+    mergeServerThreads([]);
+
+    fetch(`/api/social/drafts/${encodeURIComponent(user.uid)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d?.drafts)) setPostDrafts(d.drafts);
+      })
+      .catch(() => {});
+
     const unsubThreads = onSnapshot(
       query(
         collection(db, 'threads'),
@@ -623,31 +916,29 @@ export default function App() {
         limit(30)
       ),
       (snap) => {
-        setThreads((prev) =>
-          snap.docs.map((d) => {
-            const data = d.data();
-            const existingMsgs = prev.find((t) => t.id === d.id)?.messages || [];
-            return {
-              id: d.id,
-              participantIds: Array.isArray(data.participantIds) ? data.participantIds : [],
-              title: data.title,
-              subtitle: data.subtitle,
-              universityId: data.universityId,
-              isGroup: Boolean(data.isGroup),
-              lastMessage: data.lastMessage,
-              updatedAt: formatTimestampIso(data.updatedAt),
-              messages: existingMsgs,
-            };
-          })
-        );
+        const fsThreads: ChatThread[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            participantIds: Array.isArray(data.participantIds) ? data.participantIds : [],
+            title: data.title,
+            subtitle: data.subtitle,
+            universityId: data.universityId,
+            isGroup: Boolean(data.isGroup),
+            lastMessage: data.lastMessage,
+            updatedAt: formatTimestampIso(data.updatedAt),
+            messages: [],
+          };
+        });
+        mergeServerThreads(fsThreads);
       },
       () => {}
     );
 
     const unsubNotifs = onSnapshot(
-      query(collection(db, 'notifications'), where('recipientId', '==', user.uid), limit(30)),
+      query(collection(db, 'notifications'), where('recipientId', '==', user.uid), limit(50)),
       (snap) => {
-        setNotifications(
+        setFirestoreNotifications(
           snap.docs.map((d) => {
             const data = d.data();
             return {
@@ -655,9 +946,16 @@ export default function App() {
               recipientId: data.recipientId,
               title: data.title,
               body: data.body,
-              channel: data.channel,
-              deliveryStatus: data.deliveryStatus,
+              channel: data.channel || 'in_app',
+              deliveryStatus: data.deliveryStatus || 'delivered',
               read: Boolean(data.read),
+              category: data.category,
+              eventType: data.eventType,
+              senderId: data.senderId,
+              senderName: data.senderName,
+              senderAvatar: data.senderAvatar,
+              targetType: data.targetType,
+              targetId: data.targetId,
               createdAt: formatTimestampIso(data.createdAt),
             };
           })
@@ -666,74 +964,662 @@ export default function App() {
       () => {}
     );
 
+    const unsubFollows = onSnapshot(
+      query(collection(db, 'follows'), where('followerId', '==', user.uid), limit(200)),
+      (snap) => {
+        setFollowedUserIds(
+          snap.docs.map((d) => String(d.data().targetUserId || '')).filter(Boolean)
+        );
+      },
+      () => {}
+    );
+
     return () => {
       unsubThreads();
       unsubNotifs();
+      unsubFollows();
     };
   }, [user]);
 
-  // Subscribe to messages for the active thread (primitive dependency avoids listener thrashing)
+  // Load user's presence privacy settings
+  useEffect(() => {
+    if (!user?.uid) {
+      setPresencePrivacy(DEFAULT_PRESENCE_PRIVACY);
+      return;
+    }
+    fetch(`/api/presence/privacy/${encodeURIComponent(user.uid)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.ok && d?.privacy) setPresencePrivacy(d.privacy as PresencePrivacySettings);
+      })
+      .catch(() => {});
+  }, [user?.uid]);
+
+  // Real-time WebSocket Gateway for Multi-Device Presence, Typing, Messages, Stories, Posts & Profiles
+  useEffect(() => {
+    const sid = presenceSessionIdRef.current;
+    fetch(`/api/realtime/presence${user?.uid ? `?viewerId=${encodeURIComponent(user.uid)}` : ''}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d?.onlineUserIds)) setOnlineUserIds(d.onlineUserIds);
+      })
+      .catch(() => {});
+
+    if (typeof window === 'undefined' || !user?.uid) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws/realtime?userId=${encodeURIComponent(
+      user.uid
+    )}&sessionId=${encodeURIComponent(sid)}&universityId=${encodeURIComponent(activeUniversityId)}`;
+
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
+
+    const connectWs = () => {
+      if (closed) return;
+      ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        retryAttempt = 0;
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'presence_heartbeat', userId: user.uid, sessionId: sid }));
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(String(ev.data)) as Record<string, any>;
+          if (data.type === 'connected' && Array.isArray(data.onlineUserIds)) {
+            setOnlineUserIds(data.onlineUserIds);
+          } else if (data.type === 'presence_snapshot' && data.presenceMap) {
+            setPresenceMap((prev) => ({ ...prev, ...(data.presenceMap as Record<string, ResolvedPresenceView>) }));
+          } else if (data.type === 'presence_delta' && data.userId && data.presence) {
+            const pView = data.presence as ResolvedPresenceView;
+            setPresenceMap((prev) => ({ ...prev, [String(data.userId)]: pView }));
+            setOnlineUserIds((prev) => {
+              const s = new Set(prev);
+              if (pView.status === 'online') s.add(String(data.userId));
+              else s.delete(String(data.userId));
+              return Array.from(s);
+            });
+          } else if (data.type === 'presence_update' && Array.isArray(data.onlineUserIds)) {
+            setOnlineUserIds(data.onlineUserIds);
+          } else if (data.type === 'chat_typing' && data.threadId && data.userId) {
+            const tid = String(data.threadId);
+            setTypingByThread((prev) => {
+              const curr = (prev[tid] || []).filter(
+                (item) => item.userId !== data.userId && Date.now() - item.ts < 5000
+              );
+              if (data.isTyping) {
+                curr.push({
+                  userId: String(data.userId),
+                  senderName: String(data.senderName || 'Student'),
+                  ts: Date.now(),
+                });
+              }
+              return { ...prev, [tid]: curr };
+            });
+        } else if (data.type === 'story_update') {
+          if (data.action === 'delete' && data.storyId) {
+            setStories((prev) => prev.filter((s) => s.id !== data.storyId));
+          } else if (data.story) {
+            const st = data.story as CampusStory;
+            setStories((prev) => {
+              const filtered = prev.filter((x) => x.id !== st.id && isStoryActive(x));
+              return [st, ...filtered].sort(
+                (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+              );
+            });
+          }
+        } else if (data.type === 'post_update') {
+          if (data.action === 'delete' && data.postId) {
+            setPosts((prev) => prev.filter((p) => p.id !== data.postId));
+          } else if (data.post) {
+            const p = data.post as CampusPost;
+            setPosts((prev) => {
+              const exists = prev.some((x) => x.id === p.id);
+              return exists
+                ? prev.map((x) => (x.id === p.id ? p : x))
+                : [p, ...prev];
+            });
+          }
+        } else if (data.type === 'post_comment' && data.postId && data.comment) {
+          const postId = String(data.postId);
+          const comment = data.comment as PostComment;
+          setCommentsByPost((prev) => {
+            const list = prev[postId] || [];
+            if (list.some((c) => c.id === comment.id)) return prev;
+            return { ...prev, [postId]: [...list, comment] };
+          });
+          setPosts((prev) =>
+            prev.map((p) =>
+              p.id === postId
+                ? { ...p, commentsCount: Number(data.commentsCount || p.commentsCount + 1) }
+                : p
+            )
+          );
+        } else if (data.type === 'thread_update' && data.thread) {
+          const thr = data.thread as ChatThread;
+          setThreads((prev) => {
+            const exists = prev.some((t) => t.id === thr.id);
+            const next = exists
+              ? prev.map((t) =>
+                  t.id === thr.id
+                    ? { ...thr, messages: thr.messages?.length ? thr.messages : t.messages }
+                    : t
+                )
+              : [thr, ...prev];
+            return next.sort(
+              (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+            );
+          });
+        } else if (
+          (data.type === 'chat_message' ||
+            data.type === 'chat_message_update' ||
+            data.type === 'chat_message_delete') &&
+          data.thread
+        ) {
+          const thr = data.thread as ChatThread;
+          const sanitizedMsgs = (thr.messages || []).filter((m) => !m.deletedFor?.includes(user?.uid || ''));
+          const cleanThr = { ...thr, messages: sanitizedMsgs };
+          setThreads((prev) => {
+            const exists = prev.some((t) => t.id === cleanThr.id);
+            const next = exists ? prev.map((t) => (t.id === cleanThr.id ? cleanThr : t)) : [cleanThr, ...prev];
+            return next.sort(
+              (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+            );
+          });
+        } else if (data.type === 'profile_update' && data.ownerId) {
+          if (data.ownerId === user?.uid && (data.verificationStatus || data.role)) {
+            setProfile((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    verificationStatus: data.verificationStatus || prev.verificationStatus,
+                    ...(data.faculty ? { faculty: data.faculty } : {}),
+                    ...(data.department ? { department: data.department } : {}),
+                    ...(data.role === FOUNDER_OWNER_ROLE || data.isFounderOwner === true
+                      ? { role: FOUNDER_OWNER_ROLE, isFounderOwner: true, founderBadgeLabel: 'FOUNDER & OWNER' as const }
+                      : {}),
+                  }
+                : prev
+            );
+          }
+          setPublicProfiles((prev) =>
+            prev.map((p) => {
+              if (p.ownerId !== data.ownerId) return p;
+              const isFounder =
+                isFounderOwnerAccount(p) ||
+                data.role === FOUNDER_OWNER_ROLE ||
+                data.isFounderOwner === true;
+              const next: PublicProfileCard = {
+                ...p,
+                displayName: data.fullName || p.displayName,
+                verificationStatus: data.verificationStatus || p.verificationStatus,
+                avatarDataUrl:
+                  data.avatarDataUrl !== undefined ? data.avatarDataUrl : p.avatarDataUrl,
+                avatarUrl: data.avatarUrl !== undefined ? data.avatarUrl : p.avatarUrl,
+                coverDataUrl:
+                  data.coverDataUrl !== undefined ? data.coverDataUrl : p.coverDataUrl,
+                coverUrl: data.coverUrl !== undefined ? data.coverUrl : p.coverUrl,
+                ...(isFounder
+                  ? {
+                      role: FOUNDER_OWNER_ROLE,
+                      isFounderOwner: true,
+                      founderBadgeLabel: 'FOUNDER & OWNER' as const,
+                    }
+                  : {}),
+              };
+              if (isFounder) delete next.matricNumber;
+              return next;
+            })
+          );
+        }
+      } catch {
+        // ignore invalid WS frame
+      }
+      };
+
+      ws.onclose = () => {
+        if (closed) return;
+        retryAttempt += 1;
+        const delayMs = Math.min(15_000, 1000 * 2 ** Math.min(retryAttempt, 4));
+        reconnectTimer = setTimeout(connectWs, delayMs);
+      };
+    };
+
+    connectWs();
+
+    const heartbeatTimer = setInterval(() => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'presence_heartbeat', userId: user.uid, sessionId: sid }));
+      } else {
+        void fetch('/api/presence/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: user.uid, sessionId: sid }),
+        }).catch(() => {});
+      }
+    }, 20_000);
+
+    const handleBeforeUnload = () => {
+      try {
+        const blob = new Blob([JSON.stringify({ sessionId: sid })], { type: 'application/json' });
+        navigator.sendBeacon?.('/api/presence/disconnect', blob);
+      } catch {
+        // ignore
+      }
+    };
+    const handleOnlineAgain = () => {
+      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) connectWs();
+      else if (wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'presence_heartbeat', userId: user.uid, sessionId: sid }));
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('online', handleOnlineAgain);
+
+    const typingCleanup = setInterval(() => {
+      setTypingByThread((prev) => {
+        const next: Record<string, { userId: string; senderName: string; ts: number }[]> = {};
+        let changed = false;
+        const now = Date.now();
+        for (const [tid, list] of Object.entries(prev)) {
+          const fresh = list.filter((i) => now - i.ts < 4500);
+          if (fresh.length !== list.length) changed = true;
+          if (fresh.length > 0) next[tid] = fresh;
+        }
+        return changed ? next : prev;
+      });
+    }, 2500);
+
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(heartbeatTimer);
+      clearInterval(typingCleanup);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('online', handleOnlineAgain);
+      if (wsRef.current === ws) wsRef.current = null;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+    };
+  }, [user?.uid, activeUniversityId]);
+
+  // Scoped presence subscription: subscribe ONLY to visible/relevant users instead of global broadcast
+  useEffect(() => {
+    if (!user?.uid) return;
+    const ids = new Set<string>([user.uid]);
+    for (const p of publicProfiles.slice(0, 80)) ids.add(p.ownerId);
+    for (const po of posts.slice(0, 40)) ids.add(po.authorId);
+    for (const st of stories.slice(0, 40)) ids.add(st.authorId);
+    for (const thr of threads.slice(0, 40)) {
+      for (const pid of thr.participantIds) ids.add(pid);
+    }
+    for (const n of serverNotifications.slice(0, 40)) {
+      if (n.senderId) ids.add(n.senderId);
+    }
+    const targetUserIds = Array.from(ids).slice(0, 200);
+
+    // Sync follow/contact edges cheaply for followers/contacts privacy scopes
+    const contactSet = new Set<string>();
+    for (const thr of threads) {
+      if (!thr.isGroup) {
+        for (const pid of thr.participantIds) {
+          if (pid !== user.uid) contactSet.add(pid);
+        }
+      }
+    }
+    void fetch('/api/presence/edges', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: user.uid,
+        followingIds: followedUserIds,
+        contactIds: Array.from(contactSet),
+      }),
+    }).catch(() => {});
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({ type: 'presence_subscribe', userId: user.uid, targetUserIds })
+      );
+    } else {
+      void fetch('/api/presence/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ viewerUserId: user.uid, targetUserIds }),
+      })
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.ok && d?.presenceMap) {
+            setPresenceMap((prev) => ({ ...prev, ...(d.presenceMap as Record<string, ResolvedPresenceView>) }));
+          }
+        })
+        .catch(() => {});
+    }
+  }, [user?.uid, publicProfiles, posts, stories, threads, followedUserIds, serverNotifications]);
+
+  // Real-time Server Notification Sync (SSE + Preferences + Device Tokens + Offline Reconnect)
+  useEffect(() => {
+    if (!user?.uid) return;
+    const uid = user.uid;
+    let active = true;
+
+    const refreshNotificationsFromServer = async () => {
+      try {
+        const res = await fetch(`/api/notifications?recipientId=${encodeURIComponent(uid)}&limit=100`);
+        const data = await res.json();
+        if (active && data?.ok && Array.isArray(data.items)) {
+          setServerNotifications(data.items);
+        }
+      } catch {
+        // Offline or network hiccup — handled on reconnect
+      }
+    };
+
+    refreshNotificationsFromServer();
+
+    fetch(`/api/notifications/preferences/${encodeURIComponent(uid)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (active && d?.preferences) setNotificationPreferences(d.preferences);
+      })
+      .catch(() => {});
+
+    fetch(`/api/notifications/devices/${encodeURIComponent(uid)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (active && Array.isArray(d?.devices)) setDeviceTokens(d.devices);
+      })
+      .catch(() => {});
+
+    // Register push service worker silently
+    registerPushServiceWorker().then((reg) => {
+      if (reg && 'Notification' in window && Notification.permission === 'granted') {
+        const token = getOrCreateClientDeviceToken();
+        const platform = /android/i.test(navigator.userAgent)
+          ? 'android'
+          : /iphone|ipad|ipod/i.test(navigator.userAgent)
+            ? 'ios'
+            : 'web';
+        fetch('/api/notifications/device-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token,
+            userId: uid,
+            platform,
+            deviceName: `${platform.toUpperCase()} Browser`,
+            userAgent: navigator.userAgent,
+          }),
+        })
+          .then(() => fetch(`/api/notifications/devices/${encodeURIComponent(uid)}`))
+          .then((r) => r.json())
+          .then((d) => {
+            if (active && Array.isArray(d?.devices)) setDeviceTokens(d.devices);
+          })
+          .catch(() => {});
+      }
+    });
+
+    const es = new EventSource(`/api/notifications/stream?recipientId=${encodeURIComponent(uid)}`);
+    es.addEventListener('notification', (ev: MessageEvent) => {
+      try {
+        const incoming = JSON.parse(ev.data) as NotificationItem;
+        if (!incoming?.id) return;
+
+        setServerNotifications((prev) => {
+          if (prev.some((n) => n.id === incoming.id)) return prev;
+          return [incoming, ...prev];
+        });
+
+        const currentPrefs = prefsRef.current;
+        if (currentPrefs?.inAppPopups !== false) {
+          setFloatingToasts((prev) => {
+            if (prev.some((t) => t.id === incoming.id)) return prev;
+            return [incoming, ...prev].slice(0, 6);
+          });
+        }
+
+        const quiet = isWithinQuietHours(currentPrefs);
+        if (!quiet || incoming.category === 'security') {
+          if (currentPrefs?.soundEnabled !== false) playNotificationChime();
+          if (currentPrefs?.vibrationEnabled !== false) triggerDeviceVibration();
+        }
+      } catch {
+        // ignore parse errors
+      }
+    });
+
+    const onVisibilityOrOnline = () => {
+      if (document.visibilityState === 'visible') {
+        refreshNotificationsFromServer();
+      }
+    };
+    window.addEventListener('online', refreshNotificationsFromServer);
+    document.addEventListener('visibilitychange', onVisibilityOrOnline);
+
+    return () => {
+      active = false;
+      es.close();
+      window.removeEventListener('online', refreshNotificationsFromServer);
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+    };
+  }, [user?.uid]);
+
+  // Subscribe to messages for the active thread and mark read cleanly
   const resolvedThreadId = activeThreadId || threads[0]?.id || null;
   useEffect(() => {
     if (!user || !resolvedThreadId) return;
+    fetch(`/api/social/threads/${encodeURIComponent(resolvedThreadId)}/read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid }),
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.thread) {
+          setThreads((prev) => prev.map((t) => (t.id === resolvedThreadId ? d.thread : t)));
+        }
+      })
+      .catch(() => {});
+
     const unsub = onSnapshot(
       query(collection(db, 'threads', resolvedThreadId, 'messages'), orderBy('createdAt', 'asc'), limit(80)),
       (snap) => {
-        const msgs: ChatMessage[] = snap.docs.map((d) => {
+        const fsMsgs: ChatMessage[] = snap.docs.map((d) => {
           const data = d.data();
           return {
             id: d.id,
             senderId: data.senderId,
             senderName: data.senderName,
+            senderAvatar: data.senderAvatar,
             body: data.body,
             mediaDataUrl: data.mediaDataUrl,
+            mediaUrl: data.mediaUrl,
             mediaType: data.mediaType,
+            fileName: data.fileName,
+            mimeType: data.mimeType,
+            durationSec: data.durationSec,
+            replyTo: data.replyTo,
+            forwardedFrom: data.forwardedFrom,
+            reactions: data.reactions,
+            isEdited: Boolean(data.isEdited),
+            editedAt: data.editedAt ? formatTimestampIso(data.editedAt) : undefined,
+            deletedFor: Array.isArray(data.deletedFor) ? data.deletedFor : [],
+            deletedForEveryone: Boolean(data.deletedForEveryone),
             createdAt: formatTimestampIso(data.createdAt),
           };
         });
-        setThreads((prev) => prev.map((t) => (t.id === resolvedThreadId ? { ...t, messages: msgs } : t)));
+        setThreads((prev) =>
+          prev.map((t) => {
+            if (t.id !== resolvedThreadId) return t;
+            const map = new Map<string, ChatMessage>();
+            for (const m of t.messages || []) map.set(m.id, m);
+            for (const m of fsMsgs) {
+              const existing = map.get(m.id);
+              const mergedDeletedFor = Array.from(
+                new Set([...(existing?.deletedFor || []), ...(m.deletedFor || [])])
+              );
+              const isDelEveryone = Boolean(existing?.deletedForEveryone || m.deletedForEveryone);
+              map.set(m.id, {
+                ...(existing || {}),
+                ...m,
+                deletedFor: mergedDeletedFor,
+                deletedForEveryone: isDelEveryone,
+                ...(isDelEveryone
+                  ? {
+                      body: 'This message was deleted',
+                      mediaDataUrl: undefined,
+                      mediaUrl: undefined,
+                      fileName: undefined,
+                      mimeType: undefined,
+                      durationSec: undefined,
+                    }
+                  : {}),
+              });
+            }
+            const merged = Array.from(map.values())
+              .filter((m) => !m.deletedFor?.includes(user.uid))
+              .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+            return { ...t, messages: merged };
+          })
+        );
       },
       () => {}
     );
     return () => unsub();
   }, [user, resolvedThreadId]);
 
+  // Public profiles directory subscription with server-store merge
+  useEffect(() => {
+    const mergeServerProfiles = (firestoreProfiles: PublicProfileCard[]) => {
+      fetch('/api/student/public-profiles')
+        .then((r) => r.json())
+        .then((d) => {
+          const serverList: PublicProfileCard[] = Array.isArray(d?.profiles) ? d.profiles : [];
+          const serverMap = new Map<string, PublicProfileCard>();
+          const mergedMap = new Map<string, PublicProfileCard>();
+          for (const sp of serverList) {
+            serverMap.set(sp.ownerId, sp);
+            mergedMap.set(sp.ownerId, sp);
+          }
+          for (const fp of firestoreProfiles) {
+            mergedMap.set(fp.ownerId, mergePublicProfileWithAuthority(fp, serverMap.get(fp.ownerId)));
+          }
+          setPublicProfiles(Array.from(mergedMap.values()));
+        })
+        .catch(() => {
+          setPublicProfiles(firestoreProfiles);
+        });
+    };
+
+    const unsub = onSnapshot(
+      query(collection(db, 'publicProfiles'), limit(300)),
+      (snap) => {
+        const firestoreProfiles: PublicProfileCard[] = snap.docs.map((d) => {
+          const data = d.data();
+          const isFounder = data.role === FOUNDER_OWNER_ROLE || data.isFounderOwner === true;
+          const card: PublicProfileCard = {
+            ownerId: data.ownerId || d.id,
+            displayName: data.displayName || 'Student',
+            handle: data.handle || 'student',
+            universityId: data.universityId || activeUniversity.id,
+            universityShortName: data.universityShortName,
+            faculty: data.faculty,
+            department: data.department,
+            level: data.level,
+            studentCategory: data.studentCategory,
+            admissionYear: typeof data.admissionYear === 'number' ? data.admissionYear : undefined,
+            ...(isFounder ? {} : { matricNumber: data.matricNumber }),
+            verificationStatus: data.verificationStatus || 'unverified',
+            role: isFounder ? FOUNDER_OWNER_ROLE : (data.role || 'student'),
+            isFounderOwner: isFounder,
+            ...(isFounder ? { founderBadgeLabel: 'FOUNDER & OWNER' as const } : {}),
+            platformPosition: isFounder ? data.platformPosition : undefined,
+            platformName: isFounder ? data.platformName : undefined,
+            bio: data.bio,
+            avatarDataUrl: data.avatarDataUrl,
+            avatarUrl: data.avatarUrl,
+            coverDataUrl: data.coverDataUrl,
+            coverUrl: data.coverUrl,
+            age: typeof data.age === 'number' ? data.age : undefined,
+            birthYear: typeof data.birthYear === 'number' ? data.birthYear : undefined,
+            birthDate: data.birthDate,
+          };
+          return card;
+        });
+        mergeServerProfiles(firestoreProfiles);
+      },
+      () => {
+        mergeServerProfiles([]);
+      }
+    );
+    return () => unsub();
+  }, [activeUniversity.id]);
+
   // Admin queues & bounded real stats
   useEffect(() => {
     if (!isAdmin) return;
+    const mergeServerRequests = async (firestoreRequests: VerificationSubmission[]) => {
+      try {
+        const token = user ? await user.getIdToken().catch(() => null) : null;
+        const r = await fetch('/api/student/verification-requests', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!r.ok) {
+          setVerificationQueue(firestoreRequests);
+          return;
+        }
+        const d = await r.json();
+        const serverList: VerificationSubmission[] = Array.isArray(d?.requests) ? d.requests : [];
+        const mergedMap = new Map<string, VerificationSubmission>();
+        for (const sr of serverList) mergedMap.set(sr.id, sr);
+        for (const fr of firestoreRequests) mergedMap.set(fr.id, fr);
+        setVerificationQueue(Array.from(mergedMap.values()));
+      } catch {
+        setVerificationQueue(firestoreRequests);
+      }
+    };
+
     const unsubQueue = onSnapshot(
       query(collection(db, 'verificationRequests'), limit(50)),
       (snap) => {
-        setVerificationQueue(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              ownerId: data.ownerId,
-              fullName: data.fullName,
-              email: data.email,
-              universityId: data.universityId,
-              country: data.country,
-              faculty: data.faculty,
-              department: data.department,
-              level: data.level,
-              studentCategory: data.studentCategory,
-              admissionYear: typeof data.admissionYear === 'number' ? data.admissionYear : undefined,
-              matricNumber: data.matricNumber,
-              evidenceMethod: data.evidenceMethod,
-              institutionalEmail: data.institutionalEmail,
-              aiAdvisoryNote: data.aiAdvisoryNote,
-              status: data.status,
-              reviewNote: data.reviewNote,
-              formatValidationStatus: data.formatValidationStatus,
-              matchedRuleLabel: data.matchedRuleLabel,
-              identityKey: data.identityKey,
-              submittedAt: formatTimestampIso(data.createdAt),
-            };
-          })
-        );
+        const firestoreRequests = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            ownerId: data.ownerId,
+            fullName: data.fullName,
+            email: data.email,
+            universityId: data.universityId,
+            country: data.country,
+            faculty: data.faculty,
+            department: data.department,
+            level: data.level,
+            studentCategory: data.studentCategory,
+            admissionYear: typeof data.admissionYear === 'number' ? data.admissionYear : undefined,
+            matricNumber: data.matricNumber,
+            evidenceMethod: data.evidenceMethod,
+            institutionalEmail: data.institutionalEmail,
+            aiAdvisoryNote: data.aiAdvisoryNote,
+            status: data.status,
+            reviewNote: data.reviewNote,
+            formatValidationStatus: data.formatValidationStatus,
+            matchedRuleLabel: data.matchedRuleLabel,
+            identityKey: data.identityKey,
+            submittedAt: formatTimestampIso(data.createdAt),
+          };
+        });
+        mergeServerRequests(firestoreRequests);
       },
-      () => {}
+      () => {
+        mergeServerRequests([]);
+      }
     );
 
     const unsubReports = onSnapshot(
@@ -838,10 +1724,49 @@ export default function App() {
     };
   }, [isAdmin]);
 
+  const dispatchServerNotification = useCallback(
+    async (payload: {
+      recipientId: string;
+      eventType: NotificationEventType;
+      title: string;
+      body: string;
+      senderId?: string;
+      senderName?: string;
+      senderAvatar?: string;
+      senderHandle?: string;
+      targetType?: NotificationItem['targetType'];
+      targetId?: string;
+      targetUniversityId?: string;
+      priority?: 'low' | 'normal' | 'high' | 'urgent';
+      idempotencyKey?: string;
+    }) => {
+      try {
+        await fetch('/api/notifications/dispatch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        // Non-blocking best-effort dispatch
+      }
+    },
+    []
+  );
+
   // Auth handlers
   const handleGoogleSignIn = async () => {
-    await signInWithPopup(auth, googleProvider);
+    const cred = await signInWithPopup(auth, googleProvider);
     notify('Signed in with Google.');
+    const hourBucket = new Date().toISOString().slice(0, 13);
+    void dispatchServerNotification({
+      recipientId: cred.user.uid,
+      eventType: 'security_new_signin',
+      title: 'New account sign-in detected',
+      body: `Signed in via Google (${cred.user.email || 'campus account'}).`,
+      targetType: 'settings',
+      priority: 'urgent',
+      idempotencyKey: `signin_${cred.user.uid}_${hourBucket}`,
+    });
   };
 
   const handleEmailAuth = async (
@@ -855,10 +1780,46 @@ export default function App() {
       if (fullName) await updateProfile(cred.user, { displayName: fullName });
       await sendEmailVerification(cred.user);
       notify('Account created! Please verify your email address before posting.');
+      void dispatchServerNotification({
+        recipientId: cred.user.uid,
+        eventType: 'account_activity',
+        title: 'Welcome to FACEPOI CAMPUS',
+        body: 'Verify your student profile and email address to unlock full campus features.',
+        targetType: 'profile',
+        idempotencyKey: `welcome_${cred.user.uid}`,
+      });
     } else {
-      await signInWithEmailAndPassword(auth, email, password);
+      const cred = await signInWithEmailAndPassword(auth, email, password);
       notify('Signed in successfully.');
+      const hourBucket = new Date().toISOString().slice(0, 13);
+      void dispatchServerNotification({
+        recipientId: cred.user.uid,
+        eventType: 'security_new_signin',
+        title: 'New account sign-in detected',
+        body: `Email sign-in to FACEPOI CAMPUS (${cred.user.email || email}).`,
+        targetType: 'settings',
+        priority: 'urgent',
+        idempotencyKey: `signin_${cred.user.uid}_${hourBucket}`,
+      });
     }
+  };
+
+  const handleSignOut = async () => {
+    const sid = presenceSessionIdRef.current;
+    await fetch('/api/presence/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: sid }),
+    }).catch(() => {});
+    if (user?.uid) {
+      const token = getOrCreateClientDeviceToken();
+      await fetch('/api/notifications/device-token', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, userId: user.uid }),
+      }).catch(() => {});
+    }
+    await signOut(auth);
   };
 
   const handleCheckDuplicateIdentity = async (identityKey: string): Promise<boolean> => {
@@ -867,7 +1828,17 @@ export default function App() {
       if (!snap.exists()) return false;
       return snap.data().ownerId !== user?.uid;
     } catch {
-      return false;
+      try {
+        const res = await fetch('/api/student/check-duplicate-identity', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identityKey, ownerId: user?.uid }),
+        });
+        const data = await res.json();
+        return Boolean(data?.hasDuplicate);
+      } catch {
+        return false;
+      }
     }
   };
 
@@ -875,31 +1846,84 @@ export default function App() {
     sub: Omit<VerificationSubmission, 'id' | 'submittedAt'>
   ) => {
     if (!user) throw new Error('Sign in required.');
-    if (!user.emailVerified) {
-      throw new Error('Verify your email address first so Firestore rules authorize this submission.');
-    }
 
-    // Reserve deterministic identity key to prevent duplicate matriculation records
-    const indexRef = doc(db, 'identityIndex', sub.identityKey);
-    const indexSnap = await getDoc(indexRef);
-    if (!indexSnap.exists()) {
-      await setDoc(indexRef, {
+    let firestoreSucceeded = false;
+
+    // 1. Attempt Firestore write first
+    try {
+      const indexRef = doc(db, 'identityIndex', sub.identityKey);
+      const indexSnap = await getDoc(indexRef);
+      if (!indexSnap.exists()) {
+        await setDoc(indexRef, {
+          ownerId: user.uid,
+          universityId: sub.universityId,
+          createdAt: serverTimestamp(),
+        });
+      } else if (indexSnap.data().ownerId !== user.uid) {
+        throw new Error('That university matriculation ID is already claimed by another account.');
+      }
+
+      const userRef = doc(db, 'users', user.uid);
+      const userSnap = await getDoc(userRef);
+      if (!userSnap.exists()) {
+        await setDoc(userRef, {
+          ownerId: user.uid,
+          fullName: sub.fullName,
+          email: sub.email,
+          universityId: sub.universityId,
+          faculty: sub.faculty,
+          department: sub.department,
+          level: sub.level,
+          ...(sub.studentCategory ? { studentCategory: sub.studentCategory } : {}),
+          ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
+          matricNumber: sub.matricNumber,
+          identityKey: sub.identityKey,
+          verificationStatus: sub.status,
+          role: 'student',
+          bio: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(userRef, {
+          fullName: sub.fullName,
+          universityId: sub.universityId,
+          faculty: sub.faculty,
+          department: sub.department,
+          level: sub.level,
+          ...(sub.studentCategory ? { studentCategory: sub.studentCategory } : {}),
+          ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
+          matricNumber: sub.matricNumber,
+          identityKey: sub.identityKey,
+          verificationStatus: sub.status,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const handle = (sub.email.split('@')[0] || 'student').replace(/[^a-zA-Z0-9_.]/g, '').slice(0, 32);
+      const uni = universities.find((u) => u.id === sub.universityId) || activeUniversity;
+      await setDoc(doc(db, 'publicProfiles', user.uid), {
         ownerId: user.uid,
+        displayName: sub.fullName,
+        handle,
         universityId: sub.universityId,
-        createdAt: serverTimestamp(),
+        universityShortName: uni.shortName,
+        faculty: sub.faculty,
+        department: sub.department,
+        level: sub.level,
+        ...(sub.studentCategory ? { studentCategory: sub.studentCategory } : {}),
+        ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
+        verificationStatus: sub.status,
+        bio: profile?.bio || '',
+        updatedAt: serverTimestamp(),
       });
-    } else if (indexSnap.data().ownerId !== user.uid) {
-      throw new Error('That university matriculation ID is already claimed by another account.');
-    }
 
-    const userRef = doc(db, 'users', user.uid);
-    const userSnap = await getDoc(userRef);
-    if (!userSnap.exists()) {
-      await setDoc(userRef, {
+      await addDoc(collection(db, 'verificationRequests'), {
         ownerId: user.uid,
         fullName: sub.fullName,
         email: sub.email,
         universityId: sub.universityId,
+        country: sub.country,
         faculty: sub.faculty,
         department: sub.department,
         level: sub.level,
@@ -907,80 +1931,142 @@ export default function App() {
         ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
         matricNumber: sub.matricNumber,
         identityKey: sub.identityKey,
-        verificationStatus: sub.status,
-        role: 'student',
-        bio: '',
+        evidenceMethod: sub.evidenceMethod,
+        ...(sub.institutionalEmail ? { institutionalEmail: sub.institutionalEmail } : {}),
+        ...(sub.aiAdvisoryNote ? { aiAdvisoryNote: sub.aiAdvisoryNote.slice(0, 680) } : {}),
+        status: sub.status,
+        ...(sub.formatValidationStatus ? { formatValidationStatus: sub.formatValidationStatus } : {}),
+        ...(sub.matchedRuleLabel ? { matchedRuleLabel: sub.matchedRuleLabel.slice(0, 175) } : {}),
+        ...(sub.reviewNote ? { reviewNote: sub.reviewNote.slice(0, 380) } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } else {
-      await updateDoc(userRef, {
-        fullName: sub.fullName,
+
+      try {
+        await addDoc(collection(db, 'notifications'), {
+          recipientId: user.uid,
+          title: 'Verification request received',
+          body: `Status: ${sub.status.replace('_', ' ')}. Track updates here inside FACEPOI CAMPUS.`,
+          channel: 'in_app',
+          deliveryStatus: 'delivered',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+      } catch {
+        // Notification write is non-fatal
+      }
+
+      firestoreSucceeded = true;
+    } catch (fsErr: any) {
+      if (fsErr?.message?.includes('already claimed')) {
+        throw fsErr;
+      }
+      console.warn('Firestore write note, falling back to server student store:', fsErr?.message);
+    }
+
+    // 2. Always persist to server store & run authoritative institutional record matching
+    let finalStatus: VerificationStatus = sub.status;
+    let finalReviewNote = sub.reviewNote;
+    try {
+      const idToken = await user.getIdToken().catch(() => null);
+      const srvRes = await fetch('/api/student/verify-submit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({
+          ...sub,
+          ownerId: user.uid,
+          email: user.email || sub.email,
+          avatarDataUrl: profile?.avatarDataUrl,
+          age: profile?.age,
+          birthYear: profile?.birthYear,
+          birthDate: profile?.birthDate,
+        }),
+      });
+      const srvData = await srvRes.json();
+      if (!srvRes.ok) {
+        if (srvRes.status === 409) {
+          throw new Error('That university matriculation ID is already claimed by another account.');
+        }
+        if (!firestoreSucceeded) {
+          throw new Error(srvData.error || 'Verification submission could not be processed.');
+        }
+      } else {
+        if (srvData.status) finalStatus = srvData.status as VerificationStatus;
+        if (srvData.reviewNote) finalReviewNote = String(srvData.reviewNote);
+      }
+    } catch (srvErr: any) {
+      if (!firestoreSucceeded) {
+        throw srvErr;
+      }
+    }
+
+    // 3. Immediately update local profile state (preserving server-assigned FOUNDER_OWNER role)
+    const handle = (sub.email.split('@')[0] || 'student').replace(/[^a-zA-Z0-9_.]/g, '').slice(0, 32);
+    const keepFounder = isFounderOwnerAccount(profile);
+    setProfile({
+      ownerId: user.uid,
+      fullName: sub.fullName,
+      handle,
+      email: sub.email,
+      universityId: sub.universityId,
+      faculty: sub.faculty,
+      department: sub.department,
+      level: sub.level,
+      studentCategory: sub.studentCategory,
+      admissionYear: sub.admissionYear,
+      matricNumber: sub.matricNumber,
+      identityKey: sub.identityKey,
+      verificationStatus: finalStatus,
+      role: keepFounder ? FOUNDER_OWNER_ROLE : (profile?.role || 'student'),
+      isFounderOwner: keepFounder,
+      founderBadgeLabel: keepFounder ? 'FOUNDER & OWNER' : undefined,
+      platformPosition: keepFounder ? profile?.platformPosition || 'Founder, Owner and Developer' : undefined,
+      platformName: keepFounder ? profile?.platformName || 'FACEPOI CAMPUS' : undefined,
+      bio: profile?.bio || '',
+      avatarDataUrl: profile?.avatarDataUrl,
+      age: profile?.age,
+      birthYear: profile?.birthYear,
+      birthDate: profile?.birthDate,
+      joinedDate: profile?.joinedDate || new Date().toISOString(),
+    });
+
+    // 4. Update publicProfiles directory state (never exposing founder matricNumber)
+    setPublicProfiles((prev) => {
+      const filtered = prev.filter((p) => p.ownerId !== user.uid);
+      const newCard: PublicProfileCard = {
+        ownerId: user.uid,
+        displayName: sub.fullName,
+        handle,
         universityId: sub.universityId,
         faculty: sub.faculty,
         department: sub.department,
         level: sub.level,
-        ...(sub.studentCategory ? { studentCategory: sub.studentCategory } : {}),
-        ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
-        matricNumber: sub.matricNumber,
-        identityKey: sub.identityKey,
-        verificationStatus: sub.status,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const handle = (sub.email.split('@')[0] || 'student').replace(/[^a-zA-Z0-9_.]/g, '').slice(0, 32);
-    const uni = universities.find((u) => u.id === sub.universityId) || activeUniversity;
-    await setDoc(doc(db, 'publicProfiles', user.uid), {
-      ownerId: user.uid,
-      displayName: sub.fullName,
-      handle,
-      universityId: sub.universityId,
-      universityShortName: uni.shortName,
-      faculty: sub.faculty,
-      department: sub.department,
-      level: sub.level,
-      ...(sub.studentCategory ? { studentCategory: sub.studentCategory } : {}),
-      ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
-      verificationStatus: sub.status,
-      bio: profile?.bio || '',
-      updatedAt: serverTimestamp(),
+        studentCategory: sub.studentCategory,
+        admissionYear: sub.admissionYear,
+        ...(keepFounder ? {} : { matricNumber: sub.matricNumber }),
+        verificationStatus: finalStatus,
+        role: keepFounder ? FOUNDER_OWNER_ROLE : (profile?.role || 'student'),
+        isFounderOwner: keepFounder,
+        ...(keepFounder ? { founderBadgeLabel: 'FOUNDER & OWNER' as const } : {}),
+        platformPosition: keepFounder ? profile?.platformPosition || 'Founder, Owner and Developer' : undefined,
+        platformName: keepFounder ? profile?.platformName || 'FACEPOI CAMPUS' : undefined,
+        avatarDataUrl: profile?.avatarDataUrl,
+        age: profile?.age,
+        birthYear: profile?.birthYear,
+        birthDate: profile?.birthDate,
+      };
+      return [newCard, ...filtered];
     });
 
-    await addDoc(collection(db, 'verificationRequests'), {
-      ownerId: user.uid,
-      fullName: sub.fullName,
-      email: sub.email,
-      universityId: sub.universityId,
-      country: sub.country,
-      faculty: sub.faculty,
-      department: sub.department,
-      level: sub.level,
-      ...(sub.studentCategory ? { studentCategory: sub.studentCategory } : {}),
-      ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
-      matricNumber: sub.matricNumber,
-      identityKey: sub.identityKey,
-      evidenceMethod: sub.evidenceMethod,
-      ...(sub.institutionalEmail ? { institutionalEmail: sub.institutionalEmail } : {}),
-      ...(sub.aiAdvisoryNote ? { aiAdvisoryNote: sub.aiAdvisoryNote.slice(0, 680) } : {}),
-      status: sub.status,
-      ...(sub.formatValidationStatus ? { formatValidationStatus: sub.formatValidationStatus } : {}),
-      ...(sub.matchedRuleLabel ? { matchedRuleLabel: sub.matchedRuleLabel.slice(0, 175) } : {}),
-      ...(sub.reviewNote ? { reviewNote: sub.reviewNote.slice(0, 380) } : {}),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    await addDoc(collection(db, 'notifications'), {
-      recipientId: user.uid,
-      title: 'Verification request received',
-      body: `Status: ${sub.status.replace('_', ' ')}. Track updates here inside FACEPOI CAMPUS.`,
-      channel: 'in_app',
-      deliveryStatus: 'delivered',
-      read: false,
-      createdAt: serverTimestamp(),
-    });
-    notify('Verification request submitted to Firestore.');
+    notify(
+      finalStatus === 'verified'
+        ? 'Student identity confirmed automatically against authorized records!'
+        : 'Matriculation format validated. Queued for authorized review.'
+    );
+    return { status: finalStatus, reviewNote: finalReviewNote };
   };
 
   // Admin audit logger (immutable append-only trail in /auditLogs)
@@ -1223,111 +2309,628 @@ export default function App() {
     notify(`Updated ${u.shortName} directory settings.`);
   };
 
-  // Post CRUD
-  const handleCreatePost = async (payload: {
-    body: string;
-    category: CampusPost['category'];
-    visibility: 'public' | 'campus_only';
-    mediaDataUrl?: string;
-    mediaType?: 'image';
-    mediaChecksum?: string;
-  }) => {
-    if (!user || !user.emailVerified) {
-      throw new Error('Sign in with a verified email account to post.');
-    }
-    const hashtags = Array.from(new Set(payload.body.match(/#[a-zA-Z0-9_]+/g) || [])).slice(0, 10);
-    await addDoc(collection(db, 'posts'), {
+  // Post CRUD & Polls & Drafts (Dual-layer Firestore + /api/social/*)
+  const handleCreatePost = async (payload: CreatePostSubmitPayload) => {
+    if (!user) throw new Error('Sign in to post.');
+    const hashtags = Array.from(
+      new Set([...(payload.tags || []), ...(payload.body.match(/#[a-zA-Z0-9_]+/g) || [])])
+    ).slice(0, 12);
+    const authorAvatar = profile?.avatarUrl || profile?.avatarDataUrl;
+    const nowIso = new Date().toISOString();
+    let generatedId = `post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const baseDoc = {
       authorId: user.uid,
       authorName: profile?.fullName || user.displayName || user.email?.split('@')[0] || 'Student',
       authorHandle: profile?.handle || user.email?.split('@')[0] || 'student',
+      ...(authorAvatar ? { authorAvatar } : {}),
       authorFaculty: profile?.faculty || activeUniversity.shortName,
       authorVerified: profile?.verificationStatus === 'verified',
-      universityId: activeUniversity.id,
+      universityId: payload.universityId || activeUniversity.id,
+      ...(payload.department ? { department: payload.department } : {}),
       category: payload.category,
       body: payload.body,
       hashtags,
+      tags: payload.tags || [],
+      mentions: payload.mentions || [],
+      ...(payload.feeling ? { feeling: payload.feeling } : {}),
+      ...(payload.activity ? { activity: payload.activity } : {}),
+      ...(payload.location ? { location: payload.location } : {}),
+      ...(payload.gifUrl ? { gifUrl: payload.gifUrl } : {}),
+      ...(payload.poll ? { poll: payload.poll } : {}),
+      ...(payload.mediaItems?.length ? { mediaItems: payload.mediaItems } : {}),
       ...(payload.mediaDataUrl ? { mediaDataUrl: payload.mediaDataUrl, mediaType: payload.mediaType || 'image' } : {}),
       ...(payload.mediaChecksum ? { mediaChecksum: payload.mediaChecksum } : {}),
       isOfficial: isAdmin && payload.category === 'announcement',
-      visibility: 'public',
-      likedBy: [],
-      repostedBy: [],
-      bookmarkedBy: [],
+      visibility: payload.visibility || 'public',
+      likedBy: [] as string[],
+      repostedBy: [] as string[],
+      bookmarkedBy: [] as string[],
       likesCount: 0,
       commentsCount: 0,
       repostsCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    };
+
+    try {
+      const postRef = await addDoc(collection(db, 'posts'), {
+        ...baseDoc,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      generatedId = postRef.id;
+    } catch {
+      // Fallback to server store when email isn't verified or Firestore is offline
+    }
+
+    const savedPost: CampusPost = {
+      id: generatedId,
+      ...baseDoc,
+      createdAt: nowIso,
+    };
+    setPosts((prev) => [savedPost, ...prev.filter((p) => p.id !== savedPost.id)]);
+
+    await fetch('/api/social/posts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(savedPost),
+    }).catch(() => {});
+
+    // Notify any @mentioned users in the post body
+    const mentionedHandles = Array.from(
+      new Set([
+        ...(payload.mentions || []).map((m) => m.replace(/^@/, '').toLowerCase()),
+        ...(payload.body.match(/@([a-zA-Z0-9_.]+)/g) || []).map((m) => m.slice(1).toLowerCase()),
+      ])
+    );
+    for (const h of mentionedHandles.slice(0, 6)) {
+      const target = publicProfiles.find((p) => p.handle.toLowerCase() === h && p.ownerId !== user.uid);
+      if (target) {
+        void dispatchServerNotification({
+          recipientId: target.ownerId,
+          eventType: 'mention',
+          title: 'Mentioned you in a post',
+          body: payload.body.slice(0, 140),
+          senderId: user.uid,
+          senderName: profile?.fullName || user.displayName || 'Student',
+          senderAvatar: authorAvatar,
+          targetType: 'post',
+          targetId: generatedId,
+          targetUniversityId: savedPost.universityId,
+          idempotencyKey: `mention_${generatedId}_${target.ownerId}`,
+        });
+      }
+    }
+
+    setEditingPost(null);
+    setCreatePostPresetCategory(undefined);
+    navigateTo('home');
     notify('Post published live.');
+  };
+
+  const handleUpdatePost = async (postId: string, payload: CreatePostSubmitPayload) => {
+    if (!user) throw new Error('Sign in required.');
+    const hashtags = Array.from(
+      new Set([...(payload.tags || []), ...(payload.body.match(/#[a-zA-Z0-9_]+/g) || [])])
+    ).slice(0, 12);
+    const patch: Partial<CampusPost> = {
+      body: payload.body,
+      category: payload.category,
+      visibility: payload.visibility,
+      universityId: payload.universityId,
+      department: payload.department,
+      location: payload.location,
+      feeling: payload.feeling,
+      activity: payload.activity,
+      gifUrl: payload.gifUrl,
+      poll: payload.poll,
+      hashtags,
+      tags: payload.tags,
+      mentions: payload.mentions,
+      mediaItems: payload.mediaItems,
+      mediaDataUrl: payload.mediaDataUrl,
+      mediaType: payload.mediaType,
+      mediaChecksum: payload.mediaChecksum,
+      isEdited: true,
+      editedAt: new Date().toISOString(),
+    };
+
+    try {
+      await setDoc(doc(db, 'posts', postId), { ...patch, updatedAt: serverTimestamp() }, { merge: true });
+    } catch {
+      // fallback via server social API
+    }
+
+    await fetch(`/api/social/posts/${encodeURIComponent(postId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid, isAdmin, ...patch }),
+    }).catch(() => {});
+
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, ...patch } : p)));
+    setEditingPost(null);
+    navigateTo('home');
+    notify('Post updated.');
+  };
+
+  const handleDeletePost = async (postId: string) => {
+    if (!user) return;
+    const prevPosts = [...posts];
+    setPosts((prev) => prev.filter((p) => p.id !== postId));
+    let deleted = false;
+    try {
+      await deleteDoc(doc(db, 'posts', postId));
+      deleted = true;
+    } catch {
+      // fallback
+    }
+    const res = await fetch(
+      `/api/social/posts/${encodeURIComponent(postId)}?uid=${encodeURIComponent(user.uid)}&isAdmin=${isAdmin}`,
+      { method: 'DELETE' }
+    ).catch(() => null);
+    if (res?.ok) deleted = true;
+
+    if (!deleted) {
+      setPosts(prevPosts);
+      notify('Could not delete post. Please check permissions.');
+      return;
+    }
+    notify('Post deleted.');
+  };
+
+  const handleVotePoll = async (post: CampusPost, optionId: string) => {
+    if (!user || !post.poll) return;
+    const nextPoll = voteOnPoll(post.poll, optionId, user.uid);
+    setPosts((prev) => prev.map((p) => (p.id === post.id ? { ...p, poll: nextPoll } : p)));
+    try {
+      await updateDoc(doc(db, 'posts', post.id), { poll: nextPoll, updatedAt: serverTimestamp() });
+    } catch {
+      // fallback
+    }
+    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/vote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid, optionId }),
+    }).catch(() => {});
+  };
+
+  const handleSaveDraft = async (draft: Omit<PostDraft, 'updatedAt'>) => {
+    if (!user) return;
+    const fullDraft: PostDraft = { ...draft, updatedAt: new Date().toISOString() };
+    setPostDrafts((prev) => [fullDraft, ...prev.filter((d) => d.id !== fullDraft.id)]);
+    await fetch('/api/social/drafts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(fullDraft),
+    }).catch(() => {});
+    try {
+      await setDoc(doc(db, 'postDrafts', fullDraft.id), { ...fullDraft, updatedAt: serverTimestamp() });
+    } catch {
+      // server fallback suffices
+    }
+  };
+
+  const handleDeleteDraft = async (draftId: string) => {
+    if (!user) return;
+    setPostDrafts((prev) => prev.filter((d) => d.id !== draftId));
+    await fetch(`/api/social/drafts/${encodeURIComponent(draftId)}?uid=${encodeURIComponent(user.uid)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+    try {
+      await deleteDoc(doc(db, 'postDrafts', draftId));
+    } catch {
+      // ignore
+    }
   };
 
   const handleToggleLike = async (post: CampusPost) => {
     if (!user) return;
     const liked = post.likedBy.includes(user.uid);
-    await updateDoc(doc(db, 'posts', post.id), {
-      likedBy: liked ? arrayRemove(user.uid) : arrayUnion(user.uid),
-      likesCount: increment(liked ? -1 : 1),
-      updatedAt: serverTimestamp(),
-    });
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === post.id
+          ? {
+              ...p,
+              likedBy: liked ? p.likedBy.filter((i) => i !== user.uid) : [...p.likedBy, user.uid],
+              likesCount: Math.max(0, p.likesCount + (liked ? -1 : 1)),
+            }
+          : p
+      )
+    );
+    try {
+      await updateDoc(doc(db, 'posts', post.id), {
+        likedBy: liked ? arrayRemove(user.uid) : arrayUnion(user.uid),
+        likesCount: increment(liked ? -1 : 1),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // fallback
+    }
+    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid, action: 'like' }),
+    }).catch(() => {});
+    if (!liked && post.authorId !== user.uid) {
+      void dispatchServerNotification({
+        recipientId: post.authorId,
+        eventType: 'post_like',
+        title: 'Liked your campus post',
+        body: post.body.slice(0, 100),
+        senderId: user.uid,
+        senderName: profile?.fullName || user.displayName || 'Student',
+        senderAvatar: profile?.avatarUrl || profile?.avatarDataUrl,
+        targetType: 'post',
+        targetId: post.id,
+        targetUniversityId: post.universityId,
+        idempotencyKey: `like_${post.id}_${user.uid}`,
+      });
+    }
   };
 
   const handleToggleRepost = async (post: CampusPost) => {
     if (!user) return;
     const reposted = post.repostedBy.includes(user.uid);
-    await updateDoc(doc(db, 'posts', post.id), {
-      repostedBy: reposted ? arrayRemove(user.uid) : arrayUnion(user.uid),
-      repostsCount: increment(reposted ? -1 : 1),
-      updatedAt: serverTimestamp(),
-    });
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === post.id
+          ? {
+              ...p,
+              repostedBy: reposted ? p.repostedBy.filter((i) => i !== user.uid) : [...p.repostedBy, user.uid],
+              repostsCount: Math.max(0, p.repostsCount + (reposted ? -1 : 1)),
+            }
+          : p
+      )
+    );
+    try {
+      await updateDoc(doc(db, 'posts', post.id), {
+        repostedBy: reposted ? arrayRemove(user.uid) : arrayUnion(user.uid),
+        repostsCount: increment(reposted ? -1 : 1),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // fallback
+    }
+    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid, action: 'repost' }),
+    }).catch(() => {});
+    if (!reposted && post.authorId !== user.uid) {
+      void dispatchServerNotification({
+        recipientId: post.authorId,
+        eventType: 'post_share',
+        title: 'Shared your campus post',
+        body: post.body.slice(0, 100),
+        senderId: user.uid,
+        senderName: profile?.fullName || user.displayName || 'Student',
+        senderAvatar: profile?.avatarUrl || profile?.avatarDataUrl,
+        targetType: 'post',
+        targetId: post.id,
+        targetUniversityId: post.universityId,
+        idempotencyKey: `repost_${post.id}_${user.uid}`,
+      });
+    }
   };
 
   const handleToggleBookmark = async (post: CampusPost) => {
     if (!user) return;
     const saved = post.bookmarkedBy.includes(user.uid);
-    await updateDoc(doc(db, 'posts', post.id), {
-      bookmarkedBy: saved ? arrayRemove(user.uid) : arrayUnion(user.uid),
-      updatedAt: serverTimestamp(),
-    });
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === post.id
+          ? {
+              ...p,
+              bookmarkedBy: saved
+                ? p.bookmarkedBy.filter((i) => i !== user.uid)
+                : [...p.bookmarkedBy, user.uid],
+            }
+          : p
+      )
+    );
+    try {
+      await updateDoc(doc(db, 'posts', post.id), {
+        bookmarkedBy: saved ? arrayRemove(user.uid) : arrayUnion(user.uid),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // fallback
+    }
+    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid, action: 'bookmark' }),
+    }).catch(() => {});
     notify(saved ? 'Removed from bookmarks.' : 'Saved to bookmarks.');
   };
 
   const handleAddComment = async (post: CampusPost, body: string) => {
     if (!user) return;
-    await addDoc(collection(db, 'posts', post.id, 'comments'), {
+    const avatar = profile?.avatarUrl || profile?.avatarDataUrl;
+    let commentId = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      const cRef = await addDoc(collection(db, 'posts', post.id, 'comments'), {
+        authorId: user.uid,
+        authorName: profile?.fullName || user.displayName || 'Student',
+        authorHandle: profile?.handle || 'student',
+        ...(avatar ? { authorAvatar: avatar } : {}),
+        universityShortName: activeUniversity.shortName,
+        body,
+        verified: profile?.verificationStatus === 'verified',
+        createdAt: serverTimestamp(),
+      });
+      commentId = cRef.id;
+      await updateDoc(doc(db, 'posts', post.id), {
+        commentsCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // fallback via server social store
+    }
+
+    const commentObj: PostComment = {
+      id: commentId,
       authorId: user.uid,
       authorName: profile?.fullName || user.displayName || 'Student',
       authorHandle: profile?.handle || 'student',
+      authorAvatar: avatar,
       universityShortName: activeUniversity.shortName,
       body,
       verified: profile?.verificationStatus === 'verified',
-      createdAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, 'posts', post.id), {
-      commentsCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
+      createdAt: new Date().toISOString(),
+    };
+    setCommentsByPost((prev) => ({
+      ...prev,
+      [post.id]: [...(prev[post.id] || []), commentObj],
+    }));
+    setPosts((prev) =>
+      prev.map((p) => (p.id === post.id ? { ...p, commentsCount: p.commentsCount + 1 } : p))
+    );
+    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(commentObj),
+    }).catch(() => {});
+
+    if (post.authorId !== user.uid) {
+      void dispatchServerNotification({
+        recipientId: post.authorId,
+        eventType: 'post_comment',
+        title: 'Commented on your post',
+        body: body.slice(0, 140),
+        senderId: user.uid,
+        senderName: profile?.fullName || user.displayName || 'Student',
+        senderAvatar: avatar,
+        targetType: 'post',
+        targetId: post.id,
+        targetUniversityId: post.universityId,
+        idempotencyKey: `comment_${commentId}`,
+      });
+    }
+
+    const mentionedHandles = Array.from(
+      new Set((body.match(/@([a-zA-Z0-9_.]+)/g) || []).map((m) => m.slice(1).toLowerCase()))
+    );
+    for (const h of mentionedHandles.slice(0, 5)) {
+      const target = publicProfiles.find(
+        (p) => p.handle.toLowerCase() === h && p.ownerId !== user.uid && p.ownerId !== post.authorId
+      );
+      if (target) {
+        void dispatchServerNotification({
+          recipientId: target.ownerId,
+          eventType: 'mention',
+          title: 'Mentioned you in a comment',
+          body: body.slice(0, 140),
+          senderId: user.uid,
+          senderName: profile?.fullName || user.displayName || 'Student',
+          senderAvatar: avatar,
+          targetType: 'post',
+          targetId: post.id,
+          targetUniversityId: post.universityId,
+          idempotencyKey: `cmention_${commentId}_${target.ownerId}`,
+        });
+      }
+    }
   };
 
-  const handleCreateStory = async (payload: {
-    caption: string;
-    accentTheme: CampusStory['accentTheme'];
-    mediaDataUrl?: string;
-  }) => {
-    if (!user) return;
-    const expires = Timestamp.fromDate(new Date(Date.now() + 24 * 60 * 60 * 1000));
-    await addDoc(collection(db, 'stories'), {
+  const handleToggleFollowAuthor = async (targetUserId: string, targetName: string) => {
+    if (!user || targetUserId === user.uid) return;
+    const followId = `${user.uid}_${targetUserId}`;
+    const alreadyFollowing = followedUserIds.includes(targetUserId);
+    try {
+      if (alreadyFollowing) {
+        await deleteDoc(doc(db, 'follows', followId));
+        setFollowedUserIds((prev) => prev.filter((id) => id !== targetUserId));
+        notify(`Unfollowed ${targetName}.`);
+      } else {
+        await setDoc(doc(db, 'follows', followId), {
+          followerId: user.uid,
+          targetUserId,
+          createdAt: serverTimestamp(),
+        });
+        setFollowedUserIds((prev) => (prev.includes(targetUserId) ? prev : [...prev, targetUserId]));
+        notify(`Following ${targetName}.`);
+        void dispatchServerNotification({
+          recipientId: targetUserId,
+          eventType: 'new_follower',
+          title: 'Started following you',
+          body: `${profile?.fullName || user.displayName || 'A student'} is now following your campus updates.`,
+          senderId: user.uid,
+          senderName: profile?.fullName || user.displayName || 'Student',
+          senderAvatar: profile?.avatarUrl || profile?.avatarDataUrl,
+          targetType: 'profile',
+          targetId: user.uid,
+          targetUniversityId: activeUniversity.id,
+          idempotencyKey: `follow_${user.uid}_${targetUserId}`,
+        });
+      }
+    } catch {
+      if (alreadyFollowing) {
+        setFollowedUserIds((prev) => prev.filter((id) => id !== targetUserId));
+      } else {
+        setFollowedUserIds((prev) => [...prev, targetUserId]);
+        void dispatchServerNotification({
+          recipientId: targetUserId,
+          eventType: 'new_follower',
+          title: 'Started following you',
+          body: `${profile?.fullName || user.displayName || 'A student'} is now following your campus updates.`,
+          senderId: user.uid,
+          senderName: profile?.fullName || user.displayName || 'Student',
+          senderAvatar: profile?.avatarUrl || profile?.avatarDataUrl,
+          targetType: 'profile',
+          targetId: user.uid,
+          targetUniversityId: activeUniversity.id,
+          idempotencyKey: `follow_${user.uid}_${targetUserId}`,
+        });
+      }
+    }
+  };
+
+  // Stories CRUD (Dual-layer Firestore + /api/social/stories)
+  const handleCreateStory = async (payload: CreateStoryPayload) => {
+    if (!user) throw new Error('Sign in required.');
+    const nowMs = Date.now();
+    const expiresDate = new Date(nowMs + 24 * 60 * 60 * 1000);
+    const expiresTs = Timestamp.fromDate(expiresDate);
+    const authorAvatar = profile?.avatarUrl || profile?.avatarDataUrl;
+    let storyId = `story_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const docPayload = {
       authorId: user.uid,
       authorName: profile?.fullName || user.displayName || 'Student',
       authorHandle: profile?.handle || 'student',
+      ...(authorAvatar ? { authorAvatar } : {}),
       universityId: activeUniversity.id,
       caption: payload.caption,
       ...(payload.mediaDataUrl ? { mediaDataUrl: payload.mediaDataUrl } : {}),
+      ...(payload.mediaUrl ? { mediaUrl: payload.mediaUrl } : {}),
+      mediaType: payload.mediaType,
       accentTheme: payload.accentTheme,
-      createdAt: serverTimestamp(),
-      expiresAt: expires,
-    });
+      visibility: payload.visibility,
+      viewerIds: [] as string[],
+      viewsCount: 0,
+      reactions: {},
+      repliesCount: 0,
+    };
+
+    try {
+      const ref = await addDoc(collection(db, 'stories'), {
+        ...docPayload,
+        createdAt: serverTimestamp(),
+        expiresAt: expiresTs,
+      });
+      storyId = ref.id;
+    } catch {
+      // fallback via server social store
+    }
+
+    const newStory: CampusStory = {
+      id: storyId,
+      ...docPayload,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: expiresDate.toISOString(),
+    };
+    setStories((prev) => [newStory, ...prev.filter((s) => s.id !== newStory.id)]);
+
+    await fetch('/api/social/stories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newStory),
+    }).catch(() => {});
+
     notify('Campus story published (24h).');
+  };
+
+  const handleViewStory = useCallback(
+    (storyId: string) => {
+      if (!user) return;
+      setStories((prev) =>
+        prev.map((s) => {
+          if (s.id !== storyId) return s;
+          const set = new Set(s.viewerIds || []);
+          set.add(user.uid);
+          return { ...s, viewerIds: Array.from(set), viewsCount: set.size };
+        })
+      );
+      fetch(`/api/social/stories/${encodeURIComponent(storyId)}/view`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ viewerId: user.uid }),
+      }).catch(() => {});
+    },
+    [user]
+  );
+
+  const handleReactStory = async (story: CampusStory, emoji: string) => {
+    if (!user) return;
+    const nextReactions = toggleEmojiReaction(story.reactions, emoji, user.uid);
+    setStories((prev) =>
+      prev.map((s) => (s.id === story.id ? { ...s, reactions: nextReactions } : s))
+    );
+    await fetch(`/api/social/stories/${encodeURIComponent(story.id)}/react`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid, emoji }),
+    }).catch(() => {});
+    if (story.authorId !== user.uid) {
+      void dispatchServerNotification({
+        recipientId: story.authorId,
+        eventType: 'story_reaction',
+        title: `Reacted ${emoji} to your campus story`,
+        body: story.caption.slice(0, 100),
+        senderId: user.uid,
+        senderName: profile?.fullName || user.displayName || 'Student',
+        senderAvatar: profile?.avatarUrl || profile?.avatarDataUrl,
+        targetType: 'profile',
+        targetId: story.authorId,
+        targetUniversityId: story.universityId,
+        idempotencyKey: `storyreact_${story.id}_${user.uid}_${emoji}`,
+      });
+    }
+  };
+
+  const handleReplyStory = async (story: CampusStory, replyText: string) => {
+    if (!user) return;
+    await fetch(`/api/social/stories/${encodeURIComponent(story.id)}/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid }),
+    }).catch(() => {});
+
+    const authorCard = publicProfiles.find((p) => p.ownerId === story.authorId) || {
+      ownerId: story.authorId,
+      displayName: story.authorName,
+      handle: story.authorHandle || 'student',
+      universityId: story.universityId,
+      verificationStatus: 'unverified',
+    };
+    const tid = await handleStartDirectChat(authorCard);
+    await handleSendMessage(tid, `Replied to your story: "${replyText}"`);
+    notify(`Reply sent to ${story.authorName}.`);
+  };
+
+  const handleDeleteStory = async (storyId: string) => {
+    if (!user) return;
+    const prevStories = [...stories];
+    setStories((prev) => prev.filter((s) => s.id !== storyId));
+    let deleted = false;
+    try {
+      await deleteDoc(doc(db, 'stories', storyId));
+      deleted = true;
+    } catch {
+      // ignore
+    }
+    const res = await fetch(
+      `/api/social/stories/${encodeURIComponent(storyId)}?uid=${encodeURIComponent(user.uid)}&isAdmin=${isAdmin}`,
+      { method: 'DELETE' }
+    ).catch(() => null);
+    if (res?.ok) deleted = true;
+
+    if (!deleted) {
+      setStories(prevStories);
+      notify('Could not remove story. Please check permissions.');
+      return;
+    }
+    notify('Story removed.');
   };
 
   // Academic Resource CRUD
@@ -1404,7 +3007,7 @@ export default function App() {
     payload: Omit<CampusEventItem, 'id' | 'authorId' | 'attendeeIds' | 'createdAt'>
   ) => {
     if (!user) return;
-    await addDoc(collection(db, 'events'), {
+    const evRef = await addDoc(collection(db, 'events'), {
       authorId: user.uid,
       organizer: payload.organizer,
       universityId: payload.universityId,
@@ -1419,6 +3022,26 @@ export default function App() {
       attendeeIds: [],
       createdAt: serverTimestamp(),
     });
+    if (payload.isOfficialAnnouncement || payload.kind === 'news' || payload.kind === 'event') {
+      const campusPeers = publicProfiles
+        .filter((p) => p.universityId === payload.universityId && p.ownerId !== user.uid)
+        .slice(0, 30);
+      for (const peer of campusPeers) {
+        void dispatchServerNotification({
+          recipientId: peer.ownerId,
+          eventType: payload.isOfficialAnnouncement ? 'campus_university_announcement' : 'campus_event',
+          title: payload.isOfficialAnnouncement ? `Official Announcement: ${payload.title.slice(0, 60)}` : `New Campus Event: ${payload.title.slice(0, 60)}`,
+          body: `${payload.organizer} · ${payload.dateLabel} at ${payload.venue}`,
+          senderId: user.uid,
+          senderName: profile?.fullName || payload.organizer || 'Campus Office',
+          senderAvatar: profile?.avatarDataUrl,
+          targetType: 'event',
+          targetId: evRef.id,
+          targetUniversityId: payload.universityId,
+          idempotencyKey: `event_pub_${evRef.id}_${peer.ownerId}`,
+        });
+      }
+    }
     notify('Entry published live.');
   };
 
@@ -1428,42 +3051,589 @@ export default function App() {
     await updateDoc(doc(db, 'events', item.id), {
       attendeeIds: going ? arrayRemove(user.uid) : arrayUnion(user.uid),
     });
+    if (!going && item.authorId !== user.uid) {
+      void dispatchServerNotification({
+        recipientId: item.authorId,
+        eventType: 'campus_event',
+        title: `New RSVP for ${item.title.slice(0, 60)}`,
+        body: `${profile?.fullName || user.displayName || 'A student'} is attending ${item.dateLabel} at ${item.venue}.`,
+        senderId: user.uid,
+        senderName: profile?.fullName || user.displayName || 'Student',
+        senderAvatar: profile?.avatarDataUrl,
+        targetType: 'event',
+        targetId: item.id,
+        targetUniversityId: item.universityId,
+        idempotencyKey: `rsvp_${item.id}_${user.uid}`,
+      });
+    }
   };
 
-  // Messaging CRUD
-  const handleCreateThread = async (title: string, isGroup: boolean) => {
+  // Messaging CRUD (Messenger-grade dual-layer Firestore + /api/social/threads + WebSocket)
+  const handleCreateThread = async (
+    title: string,
+    isGroup: boolean,
+    extraParticipantIds: string[] = []
+  ) => {
     if (!user) return;
-    const ref = await addDoc(collection(db, 'threads'), {
-      participantIds: [user.uid],
+    const participantIds = Array.from(new Set([user.uid, ...extraParticipantIds]));
+    let threadId = `thr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const baseThread = {
+      participantIds,
       title,
       subtitle: `${activeUniversity.shortName} · Created by ${profile?.fullName || user.displayName || 'Student'}`,
       universityId: activeUniversity.id,
       isGroup,
       lastMessage: 'Conversation created',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    setActiveThreadId(ref.id);
+    };
+    try {
+      const ref = await addDoc(collection(db, 'threads'), {
+        ...baseThread,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      threadId = ref.id;
+    } catch {
+      // server store handles persistence cleanly
+    }
+
+    const newThread: ChatThread = {
+      id: threadId,
+      ...baseThread,
+      updatedAt: new Date().toISOString(),
+      messages: [],
+    };
+    setThreads((prev) => [newThread, ...prev.filter((t) => t.id !== newThread.id)]);
+    await fetch('/api/social/threads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newThread),
+    }).catch(() => {});
+    setActiveThreadId(threadId);
   };
+
+  const handleStartDirectChat = async (targetUser: PublicProfileCard): Promise<string> => {
+    if (!user) throw new Error('Sign in required.');
+    const existing = threads.find(
+      (t) =>
+        !t.isGroup &&
+        t.participantIds.includes(targetUser.ownerId) &&
+        t.participantIds.includes(user.uid)
+    );
+    if (existing) {
+      return existing.id;
+    }
+    let threadId = `dm_${[user.uid, targetUser.ownerId].sort().join('_')}`;
+    const baseThread = {
+      participantIds: [user.uid, targetUser.ownerId],
+      title: targetUser.displayName,
+      subtitle: formatPublicIdentitySubtitle(targetUser, activeUniversity.shortName),
+      universityId: activeUniversity.id,
+      isGroup: false,
+      lastMessage: 'Direct conversation started',
+    };
+    try {
+      const ref = await addDoc(collection(db, 'threads'), {
+        ...baseThread,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      threadId = ref.id;
+    } catch {
+      // server store fallback
+    }
+    const newThread: ChatThread = {
+      id: threadId,
+      ...baseThread,
+      updatedAt: new Date().toISOString(),
+      messages: [],
+    };
+    setThreads((prev) => [newThread, ...prev.filter((t) => t.id !== newThread.id)]);
+    await fetch('/api/social/threads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newThread),
+    }).catch(() => {});
+    return threadId;
+  };
+
+  const handleUpdateProfile = async (updated: {
+    fullName: string;
+    age?: number;
+    birthYear?: number;
+    birthDate?: string;
+    bio?: string;
+    avatarDataUrl?: string;
+    avatarUrl?: string;
+    coverDataUrl?: string;
+    coverUrl?: string;
+    faculty?: string;
+    department?: string;
+    level?: string;
+    matricNumber?: string;
+  }) => {
+    if (!user) throw new Error('Sign in required.');
+
+    const patchPayload: Record<string, any> = {
+      fullName: updated.fullName,
+      ...(typeof updated.age === 'number' && Number.isFinite(updated.age) ? { age: updated.age } : {}),
+      ...(typeof updated.birthYear === 'number' && Number.isFinite(updated.birthYear)
+        ? { birthYear: updated.birthYear }
+        : {}),
+      ...(updated.birthDate !== undefined ? { birthDate: updated.birthDate } : {}),
+      ...(updated.bio !== undefined ? { bio: updated.bio } : {}),
+      ...(updated.avatarDataUrl !== undefined ? { avatarDataUrl: updated.avatarDataUrl } : {}),
+      ...(updated.avatarUrl !== undefined ? { avatarUrl: updated.avatarUrl } : {}),
+      ...(updated.coverDataUrl !== undefined ? { coverDataUrl: updated.coverDataUrl } : {}),
+      ...(updated.coverUrl !== undefined ? { coverUrl: updated.coverUrl } : {}),
+      ...(updated.faculty !== undefined ? { faculty: updated.faculty } : {}),
+      ...(updated.department !== undefined ? { department: updated.department } : {}),
+      ...(updated.level !== undefined ? { level: updated.level } : {}),
+      ...(updated.matricNumber !== undefined ? { matricNumber: updated.matricNumber } : {}),
+    };
+
+    const idToken = await user.getIdToken().catch(() => null);
+    const srvRes = await fetch(`/api/student/profile/${encodeURIComponent(user.uid)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
+      body: JSON.stringify(patchPayload),
+    });
+    const srvData = await srvRes.json().catch(() => null);
+    if (!srvRes.ok || !srvData?.ok) {
+      throw new Error(srvData?.error || 'Could not save profile changes.');
+    }
+
+    const savedProfile: StudentProfile | null = srvData.profile || null;
+    if (savedProfile) {
+      setProfile(savedProfile);
+    }
+
+    // Best-effort Firestore merge (never expose founder matricNumber in publicProfiles)
+    const isFounder = isFounderOwnerAccount(savedProfile || profile);
+    const publicPatchPayload = { ...patchPayload };
+    if (isFounder) {
+      delete publicPatchPayload.matricNumber;
+    }
+    try {
+      await setDoc(
+        doc(db, 'users', user.uid),
+        {
+          ownerId: user.uid,
+          email: user.email || '',
+          ...patchPayload,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      await setDoc(
+        doc(db, 'publicProfiles', user.uid),
+        {
+          ownerId: user.uid,
+          displayName: updated.fullName,
+          ...publicPatchPayload,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } catch {
+      // Server student store already saved authoritatively
+    }
+
+    // Update local directory immediately (preserving founder badge & privacy)
+    setPublicProfiles((prev) =>
+      prev.map((p) => {
+        if (p.ownerId !== user.uid) return p;
+        const next: PublicProfileCard = {
+          ...p,
+          displayName: updated.fullName,
+          bio: updated.bio !== undefined ? updated.bio : p.bio,
+          avatarDataUrl:
+            updated.avatarDataUrl !== undefined ? updated.avatarDataUrl : p.avatarDataUrl,
+          avatarUrl: updated.avatarUrl !== undefined ? updated.avatarUrl : p.avatarUrl,
+          coverDataUrl:
+            updated.coverDataUrl !== undefined ? updated.coverDataUrl : p.coverDataUrl,
+          coverUrl: updated.coverUrl !== undefined ? updated.coverUrl : p.coverUrl,
+          age: updated.age ?? p.age,
+          birthYear: updated.birthYear ?? p.birthYear,
+          birthDate: updated.birthDate ?? p.birthDate,
+          faculty: updated.faculty ?? p.faculty,
+          department: updated.department ?? p.department,
+          level: updated.level ?? p.level,
+          ...(isFounder ? {} : { matricNumber: updated.matricNumber ?? p.matricNumber }),
+          ...(isFounder
+            ? {
+                role: FOUNDER_OWNER_ROLE,
+                isFounderOwner: true,
+                founderBadgeLabel: 'FOUNDER & OWNER' as const,
+              }
+            : {}),
+        };
+        if (isFounder) delete next.matricNumber;
+        return next;
+      })
+    );
+    notify('Profile & settings saved live.');
+  };
+
+  const handleTypingChange = useCallback(
+    (thread: ChatThread, isTyping: boolean) => {
+      if (!user || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'typing',
+          threadId: thread.id,
+          participantIds: thread.participantIds,
+          senderName: profile?.fullName || user.displayName || 'Student',
+          isTyping,
+        })
+      );
+    },
+    [user, profile?.fullName]
+  );
 
   const handleSendMessage = async (
     threadId: string,
     body: string,
-    mediaDataUrl?: string,
-    mediaType?: 'image'
+    options?: {
+      mediaDataUrl?: string;
+      mediaUrl?: string;
+      mediaType?: 'image' | 'video' | 'audio' | 'document';
+      fileName?: string;
+      mimeType?: string;
+      durationSec?: number;
+      replyTo?: MessageReplyPreview;
+      forwardedFrom?: string;
+    }
   ) => {
     if (!user) return;
-    await addDoc(collection(db, 'threads', threadId, 'messages'), {
+    const senderAvatar = profile?.avatarUrl || profile?.avatarDataUrl;
+    const senderName = profile?.fullName || user.displayName || 'Student';
+    let msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const msgPayload: ChatMessage = {
+      id: msgId,
       senderId: user.uid,
-      senderName: profile?.fullName || user.displayName || 'Student',
+      senderName,
+      ...(senderAvatar ? { senderAvatar } : {}),
       body,
-      ...(mediaDataUrl ? { mediaDataUrl, mediaType: mediaType || 'image' } : {}),
-      createdAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, 'threads', threadId), {
-      lastMessage: body.slice(0, 120),
-      updatedAt: serverTimestamp(),
-    });
+      ...(options?.mediaDataUrl ? { mediaDataUrl: options.mediaDataUrl } : {}),
+      ...(options?.mediaUrl ? { mediaUrl: options.mediaUrl } : {}),
+      ...(options?.mediaType ? { mediaType: options.mediaType } : {}),
+      ...(options?.fileName ? { fileName: options.fileName } : {}),
+      ...(options?.mimeType ? { mimeType: options.mimeType } : {}),
+      ...(typeof options?.durationSec === 'number' ? { durationSec: options.durationSec } : {}),
+      ...(options?.replyTo ? { replyTo: options.replyTo } : {}),
+      ...(options?.forwardedFrom ? { forwardedFrom: options.forwardedFrom } : {}),
+      deliveredTo: [user.uid],
+      readBy: [user.uid],
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      const msgRef = await addDoc(collection(db, 'threads', threadId, 'messages'), {
+        ...msgPayload,
+        createdAt: serverTimestamp(),
+      });
+      msgId = msgRef.id;
+      msgPayload.id = msgRef.id;
+      await updateDoc(doc(db, 'threads', threadId), {
+        lastMessage: body.slice(0, 120),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // server store delivers reliably
+    }
+
+    const thread = threads.find((t) => t.id === threadId);
+    // Ensure thread exists on server before posting message
+    if (thread) {
+      await fetch('/api/social/threads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...thread, messages: undefined }),
+      }).catch(() => {});
+    }
+
+    const srvRes = await fetch(`/api/social/threads/${encodeURIComponent(threadId)}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(msgPayload),
+    })
+      .then((r) => r.json())
+      .catch(() => null);
+
+    setThreads((prev) =>
+      prev.map((t) => {
+        if (t.id !== threadId) return t;
+        if (srvRes?.thread) return srvRes.thread;
+        return {
+          ...t,
+          lastMessage: body.slice(0, 120),
+          updatedAt: msgPayload.createdAt,
+          messages: [...t.messages.filter((m) => m.id !== msgPayload.id), msgPayload],
+        };
+      })
+    );
+
+    if (thread) {
+      const mentionedHandles = new Set(
+        (body.match(/@([a-zA-Z0-9_.]+)/g) || []).map((m) => m.slice(1).toLowerCase())
+      );
+      for (const recipientId of thread.participantIds) {
+        if (recipientId === user.uid) continue;
+        const recipientCard = publicProfiles.find((p) => p.ownerId === recipientId);
+        const isMention = recipientCard && mentionedHandles.has(recipientCard.handle.toLowerCase());
+        const eventType: NotificationEventType = isMention
+          ? 'message_mention'
+          : thread.isGroup
+            ? 'message_group'
+            : 'message_private';
+        void dispatchServerNotification({
+          recipientId,
+          eventType,
+          title: isMention
+            ? `Mentioned you in ${thread.title}`
+            : thread.isGroup
+              ? `New message in ${thread.title}`
+              : 'New private message',
+          body: body.slice(0, 160),
+          senderId: user.uid,
+          senderName,
+          senderAvatar,
+          targetType: 'thread',
+          targetId: threadId,
+          targetUniversityId: thread.universityId,
+          idempotencyKey: `msg_${msgId}_${recipientId}`,
+        });
+      }
+    }
+  };
+
+  const handleEditMessage = async (threadId: string, messageId: string, nextBody: string) => {
+    if (!user) return;
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.id === threadId
+          ? {
+              ...t,
+              messages: t.messages.map((m) =>
+                m.id === messageId
+                  ? { ...m, body: nextBody, isEdited: true, editedAt: new Date().toISOString() }
+                  : m
+              ),
+            }
+          : t
+      )
+    );
+    await fetch(
+      `/api/social/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: user.uid, body: nextBody }),
+      }
+    ).catch(() => {});
+    try {
+      await updateDoc(doc(db, 'threads', threadId, 'messages', messageId), {
+        body: nextBody,
+        isEdited: true,
+        editedAt: serverTimestamp(),
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteMessage = async (
+    threadId: string,
+    messageId: string,
+    scope: 'me' | 'everyone'
+  ) => {
+    if (!user) return;
+
+    // Snapshot previous threads state for safe rollback on failure
+    const prevThreads = threads;
+
+    // 1. Immediate optimistic UI update
+    setThreads((prev) =>
+      prev.map((t) => {
+        if (t.id !== threadId) return t;
+        const updatedMsgs = t.messages
+          .map((m) => {
+            if (m.id !== messageId) return m;
+            if (scope === 'everyone') {
+              return {
+                ...m,
+                body: 'This message was deleted',
+                mediaDataUrl: undefined,
+                mediaUrl: undefined,
+                fileName: undefined,
+                mimeType: undefined,
+                durationSec: undefined,
+                deletedForEveryone: true,
+              };
+            }
+            return {
+              ...m,
+              deletedFor: Array.from(new Set([...(m.deletedFor || []), user.uid])),
+            };
+          })
+          .filter((m) => !m.deletedFor?.includes(user.uid));
+
+        const lastM = updatedMsgs[updatedMsgs.length - 1];
+        return {
+          ...t,
+          messages: updatedMsgs,
+          lastMessage: lastM
+            ? lastM.deletedForEveryone
+              ? 'This message was deleted'
+              : lastM.body.slice(0, 140)
+            : 'No messages yet',
+        };
+      })
+    );
+
+    let backendSuccess = false;
+    try {
+      const idToken = await user.getIdToken().catch(() => null);
+      const res = await fetch(
+        `/api/social/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(
+          messageId
+        )}?uid=${encodeURIComponent(user.uid)}&scope=${scope}`,
+        {
+          method: 'DELETE',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+        }
+      );
+      if (res.ok) {
+        backendSuccess = true;
+      } else {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || `Server deletion failed (${res.status})`);
+      }
+    } catch (apiErr: any) {
+      console.warn('Backend message deletion error:', apiErr);
+    }
+
+    let firestoreSuccess = false;
+    try {
+      if (scope === 'everyone') {
+        await updateDoc(doc(db, 'threads', threadId, 'messages', messageId), {
+          body: 'This message was deleted',
+          mediaDataUrl: '',
+          mediaUrl: '',
+          fileName: '',
+          mimeType: '',
+          durationSec: 0,
+          deletedForEveryone: true,
+        });
+      } else {
+        await updateDoc(doc(db, 'threads', threadId, 'messages', messageId), {
+          deletedFor: arrayUnion(user.uid),
+        });
+      }
+      firestoreSuccess = true;
+    } catch (fsErr) {
+      console.warn('Firestore message deletion note:', fsErr);
+    }
+
+    if (!backendSuccess && !firestoreSuccess) {
+      // Both stores failed: rollback optimistic state
+      setThreads(prevThreads);
+      notify('Message deletion failed. Please check connection and try again.');
+      return;
+    }
+
+    notify(scope === 'everyone' ? 'Message deleted for everyone.' : 'Message deleted for you.');
+  };
+
+  const handleReactMessage = async (threadId: string, messageId: string, emoji: string) => {
+    if (!user) return;
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.id === threadId
+          ? {
+              ...t,
+              messages: t.messages.map((m) =>
+                m.id === messageId
+                  ? { ...m, reactions: toggleEmojiReaction(m.reactions, emoji, user.uid) }
+                  : m
+              ),
+            }
+          : t
+      )
+    );
+    await fetch(
+      `/api/social/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(
+        messageId
+      )}/react`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: user.uid, emoji }),
+      }
+    ).catch(() => {});
+  };
+
+  const handlePinMessage = async (threadId: string, messageId: string) => {
+    if (!user) return;
+    const res = await fetch(
+      `/api/social/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(
+        messageId
+      )}/pin`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: user.uid }),
+      }
+    )
+      .then((r) => r.json())
+      .catch(() => null);
+    if (res?.thread) {
+      setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread : t)));
+    }
+  };
+
+  const handleUpdateThreadMeta = async (
+    threadId: string,
+    patch: { archive?: boolean; mute?: boolean; block?: boolean }
+  ) => {
+    if (!user) return;
+    const res = await fetch(`/api/social/threads/${encodeURIComponent(threadId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: user.uid, ...patch }),
+    })
+      .then((r) => r.json())
+      .catch(() => null);
+    if (res?.thread) {
+      setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread : t)));
+    }
+    if (typeof patch.mute === 'boolean') {
+      void handleToggleMuteThread(threadId);
+    }
+    if (typeof patch.block === 'boolean') {
+      const thr = threads.find((t) => t.id === threadId);
+      const otherIds = (thr?.participantIds || []).filter((pid) => pid !== user.uid);
+      const token = await user.getIdToken().catch(() => null);
+      if (token && otherIds.length > 0) {
+        for (const targetUserId of otherIds) {
+          void fetch('/api/presence/block', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ targetUserId, blocked: patch.block }),
+          }).catch(() => {});
+        }
+      }
+    }
   };
 
   // Reports
@@ -1491,6 +3661,24 @@ export default function App() {
   };
 
   // Admin actions
+  const handleUpdatePresencePrivacy = async (patch: Partial<PresencePrivacySettings>) => {
+    setPresencePrivacy((prev) => ({ ...prev, ...patch }));
+    const token = await user?.getIdToken().catch(() => null);
+    if (!token) return;
+    const res = await fetch('/api/presence/privacy', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      if (d?.privacy) setPresencePrivacy(d.privacy as PresencePrivacySettings);
+    }
+  };
+
   const handleReviewVerification = async (
     req: VerificationSubmission,
     decision: 'verified' | 'rejected',
@@ -1501,33 +3689,77 @@ export default function App() {
     const nextDepartment = correction?.department?.trim() || req.department;
     const assignmentChanged = nextFaculty !== req.faculty || nextDepartment !== req.department;
 
-    await updateDoc(doc(db, 'verificationRequests', req.id), {
-      status: decision,
-      reviewNote: note,
-      ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
-      updatedAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, 'users', req.ownerId), {
-      verificationStatus: decision,
-      ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
-      updatedAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, 'publicProfiles', req.ownerId), {
-      verificationStatus: decision,
-      ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
-      updatedAt: serverTimestamp(),
-    });
-    await addDoc(collection(db, 'notifications'), {
-      recipientId: req.ownerId,
-      title: `Verification ${decision}`,
-      body: assignmentChanged
-        ? `${note} Updated assignment: ${nextFaculty} / ${nextDepartment}.`
-        : note,
-      channel: 'in_app',
-      deliveryStatus: 'delivered',
-      read: false,
-      createdAt: serverTimestamp(),
-    });
+    // 1. Persist server-side FIRST (updates profiles, publicProfiles, notifications & broadcasts WS update)
+    const token = await getAdminToken().catch(() => null);
+    if (token) {
+      const srvRes = await fetch('/api/admin/verification/review', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          requestId: req.id,
+          ownerId: req.ownerId,
+          decision,
+          note,
+          ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
+        }),
+      });
+      if (srvRes.ok) {
+        setVerificationQueue((prev) =>
+          prev.map((item) =>
+            item.id === req.id
+              ? {
+                  ...item,
+                  status: decision,
+                  reviewNote: note,
+                  ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
+                }
+              : item
+          )
+        );
+      }
+    }
+
+    // 2. Best-effort sync to Firestore
+    try {
+      await updateDoc(doc(db, 'verificationRequests', req.id), {
+        status: decision,
+        reviewNote: note,
+        ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'users', req.ownerId), {
+        verificationStatus: decision,
+        ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'publicProfiles', req.ownerId), {
+        verificationStatus: decision,
+        ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Server store + live WS/SSE notification already updated
+    }
+
+    const bodyMsg = assignmentChanged
+      ? `${note} Updated assignment: ${nextFaculty} / ${nextDepartment}.`
+      : note;
+    try {
+      await addDoc(collection(db, 'notifications'), {
+        recipientId: req.ownerId,
+        title: `Verification ${decision}`,
+        body: bodyMsg,
+        channel: 'in_app',
+        deliveryStatus: 'delivered',
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal
+    }
     await logAdminAudit({
       action: assignmentChanged ? `reassign_and_${decision}` : `verification_${decision}`,
       entityType: 'verification_request',
@@ -1540,7 +3772,157 @@ export default function App() {
     notify(`Marked ${req.fullName} as ${decision}${assignmentChanged ? ' (faculty/dept updated)' : ''}.`);
   };
 
+  // Deduplicated Notification Merge (Server SSE Engine + Firestore legacy records)
+  const notifications = useMemo(() => {
+    const map = new Map<string, NotificationItem>();
+    for (const fn of firestoreNotifications) {
+      map.set(fn.id, fn);
+    }
+    for (const sn of serverNotifications) {
+      map.set(sn.id, sn);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [firestoreNotifications, serverNotifications]);
+
   const unreadCount = notifications.filter((n) => !n.read).length;
+
+  const handleMarkAsRead = async (id: string) => {
+    setServerNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+    setFirestoreNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+    if (user?.uid) {
+      await fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recipientId: user.uid }),
+      }).catch(() => {});
+      if (firestoreNotifications.some((n) => n.id === id)) {
+        await updateDoc(doc(db, 'notifications', id), { read: true }).catch(() => {});
+      }
+    }
+  };
+
+  const handleMarkAllAsRead = async () => {
+    setServerNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    setFirestoreNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    if (user?.uid) {
+      await fetch('/api/notifications/read-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recipientId: user.uid }),
+      }).catch(() => {});
+      for (const fn of firestoreNotifications.filter((n) => !n.read)) {
+        await updateDoc(doc(db, 'notifications', fn.id), { read: true }).catch(() => {});
+      }
+    }
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    setServerNotifications((prev) => prev.filter((n) => n.id !== id));
+    setFirestoreNotifications((prev) => prev.filter((n) => n.id !== id));
+    setFloatingToasts((prev) => prev.filter((t) => t.id !== id));
+    if (user?.uid) {
+      await fetch(
+        `/api/notifications/${encodeURIComponent(id)}?recipientId=${encodeURIComponent(user.uid)}`,
+        { method: 'DELETE' }
+      ).catch(() => {});
+    }
+  };
+
+  const handleOpenNotificationItem = (item: NotificationItem) => {
+    if (!item.read) {
+      void handleMarkAsRead(item.id);
+    }
+    if (item.targetType === 'thread' || item.targetType === 'message' || item.category === 'messages') {
+      if (item.targetId) setActiveThreadId(item.targetId);
+      navigateTo('messages');
+      return;
+    }
+    if (item.targetType === 'post' || item.targetType === 'comment') {
+      if (item.targetId) setActivePostCommentsId(item.targetId);
+      navigateTo('home');
+      return;
+    }
+    if (item.targetType === 'event' || item.eventType === 'campus_event') {
+      navigateTo('events');
+      return;
+    }
+    if (item.targetType === 'resource' || item.eventType === 'campus_academic') {
+      navigateTo('academics');
+      return;
+    }
+    if (item.targetType === 'listing') {
+      navigateTo('marketplace');
+      return;
+    }
+    if (item.targetType === 'ai' || item.category === 'ai') {
+      navigateTo('ai');
+      return;
+    }
+    if (item.targetType === 'settings' || item.category === 'security') {
+      setSettingsInitialTab('notifications');
+      navigateTo('settings');
+      return;
+    }
+    if (item.targetType === 'profile') {
+      navigateTo('profile');
+      return;
+    }
+    navigateTo('home');
+  };
+
+  const handleUpdateNotificationPreferences = async (patch: Partial<NotificationPreferences>) => {
+    if (!user?.uid) return;
+    const res = await fetch(`/api/notifications/preferences/${encodeURIComponent(user.uid)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (data?.preferences) {
+      setNotificationPreferences(data.preferences);
+    }
+  };
+
+  const handleToggleMuteThread = async (threadId: string) => {
+    const current = notificationPreferences?.mutedThreadIds || [];
+    const exists = current.includes(threadId);
+    const next = exists ? current.filter((id) => id !== threadId) : [...current, threadId];
+    await handleUpdateNotificationPreferences({ mutedThreadIds: next });
+    notify(exists ? 'Conversation notifications unmuted.' : 'Conversation notifications muted.');
+  };
+
+  const handleRemoveDeviceToken = async (token: string) => {
+    if (!user?.uid) return;
+    await fetch('/api/notifications/device-token', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, userId: user.uid }),
+    });
+    setDeviceTokens((prev) => prev.filter((t) => t.token !== token));
+    notify('Device unregistered from push alerts.');
+  };
+
+  const handleRequestPushPermission = async (): Promise<boolean> => {
+    if (!user?.uid) {
+      setVerifyModalOpen(true);
+      return false;
+    }
+    const result = await requestAndRegisterPushToken(user.uid);
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      setPushPermissionStatus(Notification.permission);
+    }
+    if (result.granted) {
+      const res = await fetch(`/api/notifications/devices/${encodeURIComponent(user.uid)}`);
+      const data = await res.json();
+      if (Array.isArray(data?.devices)) setDeviceTokens(data.devices);
+      notify('Browser push alerts enabled for this device.');
+      return true;
+    }
+    notify(result.error || 'Notification permission not granted.');
+    return false;
+  };
 
   const trimmedSearch = searchQuery.trim().toLowerCase();
   const searchResults = useMemo(() => {
@@ -1613,12 +3995,15 @@ export default function App() {
 
   const sidebarItems: { id: NavSection; label: string; icon: typeof Home }[] = [
     { id: 'home', label: 'Home Feed', icon: Home },
+    { id: 'stories', label: 'Campus Stories', icon: Sparkles },
+    { id: 'create', label: 'Create Post', icon: PlusSquare },
     { id: 'discover', label: 'Discover Campuses', icon: Compass },
     { id: 'academics', label: 'Academic Hub', icon: BookOpen },
     { id: 'marketplace', label: 'Marketplace', icon: ShoppingBag },
     { id: 'events', label: 'Events & News', icon: Calendar },
     { id: 'messages', label: 'Messages', icon: MessageSquare },
     { id: 'ai', label: 'FACEPOI Campus AI', icon: Sparkles },
+    { id: 'settings', label: 'Account Settings', icon: UserCog },
     { id: 'notifications', label: 'Notifications', icon: Bell },
     ...(isAdmin
       ? [
@@ -1900,9 +4285,17 @@ export default function App() {
                 onClick={() => navigateTo('profile')}
                 title="View profile"
                 aria-label="View profile"
-                className="w-9 h-9 rounded-full bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white text-xs font-bold flex items-center justify-center shrink-0 hover:opacity-95 transition-opacity"
+                className="w-9 h-9 rounded-full overflow-hidden bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white text-xs font-bold flex items-center justify-center shrink-0 hover:opacity-95 transition-opacity"
               >
-                {userInitials}
+                {profile?.avatarUrl || profile?.avatarDataUrl ? (
+                  <SafeImage
+                    src={profile.avatarUrl || profile.avatarDataUrl || ''}
+                    alt={profile.fullName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  userInitials
+                )}
               </button>
             ) : (
               <button
@@ -2022,6 +4415,7 @@ export default function App() {
         {/* 3-Column Facebook-Beta Main Workspace Shell */}
         <div className="flex-1 w-full max-w-[1440px] mx-auto flex justify-between gap-2 lg:gap-4">
           {/* Left Navigation Rail */}
+          {activeNav !== 'messages' && (
           <aside className="hidden lg:flex flex-col w-[260px] shrink-0 py-4 pl-3 pr-1 gap-0.5 sticky top-14 h-[calc(100vh-3.5rem)] overflow-y-auto no-scrollbar">
             {/* Personal Profile Shortcut Row */}
             <button
@@ -2029,18 +4423,29 @@ export default function App() {
               onClick={() => (user ? navigateTo('profile') : setVerifyModalOpen(true))}
               className="flex items-center gap-3 px-2.5 py-2 rounded-xl hover:bg-black/[0.04] dark:hover:bg-white/[0.05] text-left transition-colors mb-1"
             >
-              <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white text-xs font-bold flex items-center justify-center shrink-0">
-                {userInitials}
+              <div className="w-9 h-9 rounded-full overflow-hidden bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                {profile?.avatarUrl || profile?.avatarDataUrl ? (
+                  <SafeImage
+                    src={profile.avatarUrl || profile.avatarDataUrl || ''}
+                    alt={profile.fullName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  userInitials
+                )}
               </div>
               <div className="min-w-0 flex-1">
-                <p className="text-[14px] font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1">
-                  <span>{profile?.fullName || user?.displayName || 'Sign In / Verify ID'}</span>
+                <p className="text-[14px] font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5 flex-wrap">
+                  <span className="truncate">{profile?.fullName || user?.displayName || 'Sign In / Verify ID'}</span>
+                  {isFounderOwnerAccount(profile) && <FounderBadge size="xs" />}
                   {profile?.verificationStatus === 'verified' && (
-                    <BadgeCheck className="w-3.5 h-3.5 text-[#1877F2] shrink-0" />
+                    <BadgeCheck className="w-3.5 h-3.5 text-[#1877F2] shrink-0" aria-label="Verified student" />
                   )}
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {activeUniversity.shortName} · {user ? 'Student Profile' : 'Join your campus'}
+                  {isFounderOwnerAccount(profile)
+                    ? 'Founder & Owner · FACEPOI CAMPUS'
+                    : `${activeUniversity.shortName} · ${user ? 'Student Profile' : 'Join your campus'}`}
                 </p>
               </div>
             </button>
@@ -2052,7 +4457,13 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => navigateTo(item.id)}
+                  onClick={() => {
+                    if (item.id === 'create') {
+                      setEditingPost(null);
+                      setCreatePostPresetCategory(undefined);
+                    }
+                    navigateTo(item.id);
+                  }}
                   className={`flex items-center gap-3 px-2.5 py-2.5 rounded-xl text-[14px] transition-colors text-left ${
                     active
                       ? 'bg-[#1877F2]/10 text-[#1877F2] font-semibold'
@@ -2114,11 +4525,18 @@ export default function App() {
               <p className="truncate">{PRIMARY_ADMIN_EMAIL}</p>
             </div>
           </aside>
+          )}
 
           {/* Center Main Content Column */}
           <main
-            className={`flex-1 min-w-0 mx-auto w-full px-3 sm:px-4 py-4 pb-20 lg:pb-8 ${
-              activeNav === 'home' ? 'max-w-[680px]' : 'max-w-5xl'
+            className={`flex-1 min-w-0 mx-auto w-full ${
+              activeNav === 'messages'
+                ? 'px-1 sm:px-3 py-2 pb-16 lg:pb-2 max-w-[1440px]'
+                : activeNav === 'ai' || activeNav === 'stories' || activeNav === 'create'
+                  ? 'px-3 sm:px-4 py-4 pb-20 lg:pb-8 max-w-6xl'
+                  : activeNav === 'home'
+                    ? 'px-3 sm:px-4 py-4 pb-20 lg:pb-8 max-w-[680px]'
+                    : 'px-3 sm:px-4 py-4 pb-20 lg:pb-8 max-w-5xl'
             }`}
           >
             {activeNav === 'home' && (
@@ -2135,22 +4553,91 @@ export default function App() {
                 authUid={user?.uid || null}
                 profile={profile}
                 isAdmin={isAdmin}
+                publicProfiles={publicProfiles}
                 onOpenVerify={() => setVerifyModalOpen(true)}
-                onCreatePost={handleCreatePost}
-                onDeletePost={async (id) => {
-                  await deleteDoc(doc(db, 'posts', id));
-                  notify('Post deleted.');
+                onOpenFullComposer={(preset, postToEdit) => {
+                  setCreatePostPresetCategory(preset);
+                  setEditingPost(postToEdit || null);
+                  navigateTo('create');
                 }}
+                onOpenStoriesDashboard={() => navigateTo('stories')}
+                onDeletePost={handleDeletePost}
                 onToggleLike={handleToggleLike}
                 onToggleRepost={handleToggleRepost}
                 onToggleBookmark={handleToggleBookmark}
+                onVotePoll={handleVotePoll}
                 onAddComment={handleAddComment}
                 onCreateStory={handleCreateStory}
+                onViewStory={handleViewStory}
+                onReactStory={handleReactStory}
+                onReplyStory={handleReplyStory}
+                onDeleteStory={handleDeleteStory}
                 onReportPost={(post, reason) =>
                   handleCreateReport('post', post.id, post.body.slice(0, 60), reason)
                 }
-                openComposerSignal={composerSignal}
-                onComposerSignalHandled={() => setComposerSignal(0)}
+                followedUserIds={followedUserIds}
+                onToggleFollowAuthor={handleToggleFollowAuthor}
+                presenceMap={presenceMap}
+                onSharePost={(post) => {
+                  if (user && post.authorId !== user.uid) {
+                    void dispatchServerNotification({
+                      recipientId: post.authorId,
+                      eventType: 'shared_interaction',
+                      title: 'Shared your campus post',
+                      body: post.body.slice(0, 100),
+                      senderId: user.uid,
+                      senderName: profile?.fullName || user.displayName || 'Student',
+                      senderAvatar: profile?.avatarUrl || profile?.avatarDataUrl,
+                      targetType: 'post',
+                      targetId: post.id,
+                      targetUniversityId: post.universityId,
+                      idempotencyKey: `share_${post.id}_${user.uid}`,
+                    });
+                  }
+                }}
+              />
+            )}
+
+            {activeNav === 'create' && (
+              <CreatePostView
+                activeUniversity={activeUniversity}
+                universities={universities}
+                authUid={user?.uid || null}
+                profile={profile}
+                isAdmin={isAdmin}
+                publicProfiles={publicProfiles}
+                editingPost={editingPost}
+                presetCategory={createPostPresetCategory}
+                drafts={postDrafts}
+                onOpenVerify={() => setVerifyModalOpen(true)}
+                onCancel={() => {
+                  setEditingPost(null);
+                  setCreatePostPresetCategory(undefined);
+                  navigateTo('home');
+                }}
+                onPublishPost={handleCreatePost}
+                onUpdatePost={handleUpdatePost}
+                onSaveDraft={handleSaveDraft}
+                onDeleteDraft={handleDeleteDraft}
+              />
+            )}
+
+            {activeNav === 'stories' && (
+              <StoriesDashboardView
+                activeUniversity={activeUniversity}
+                stories={stories}
+                lowBandwidth={lowBandwidth}
+                authUid={user?.uid || null}
+                profile={profile}
+                isAdmin={isAdmin}
+                publicProfiles={publicProfiles}
+                presenceMap={presenceMap}
+                onOpenVerify={() => setVerifyModalOpen(true)}
+                onCreateStory={handleCreateStory}
+                onViewStory={handleViewStory}
+                onReactStory={handleReactStory}
+                onReplyStory={handleReplyStory}
+                onDeleteStory={handleDeleteStory}
               />
             )}
 
@@ -2236,8 +4723,15 @@ export default function App() {
                   });
                 }}
                 onDeleteResource={async (id) => {
-                  await deleteDoc(doc(db, 'academicResources', id));
-                  notify('Resource deleted.');
+                  const prev = [...resources];
+                  setResources((curr) => curr.filter((r) => r.id !== id));
+                  try {
+                    await deleteDoc(doc(db, 'academicResources', id));
+                    notify('Resource deleted.');
+                  } catch {
+                    setResources(prev);
+                    notify('Could not delete resource. Permission denied.');
+                  }
                 }}
                 onReportResource={(res, reason) =>
                   handleCreateReport('academic_resource', res.id, res.title, reason)
@@ -2259,8 +4753,15 @@ export default function App() {
                   notify(`Listing marked as ${status}.`);
                 }}
                 onDeleteListing={async (id) => {
-                  await deleteDoc(doc(db, 'marketplace', id));
-                  notify('Listing removed.');
+                  const prev = [...listings];
+                  setListings((curr) => curr.filter((l) => l.id !== id));
+                  try {
+                    await deleteDoc(doc(db, 'marketplace', id));
+                    notify('Listing removed.');
+                  } catch {
+                    setListings(prev);
+                    notify('Could not remove listing. Permission denied.');
+                  }
                 }}
                 onMessageSeller={handleMessageSeller}
                 onReportListing={(item, reason) =>
@@ -2279,8 +4780,15 @@ export default function App() {
                 onCreateEvent={handleCreateEvent}
                 onToggleRsvp={handleToggleRsvp}
                 onDeleteEvent={async (id) => {
-                  await deleteDoc(doc(db, 'events', id));
-                  notify('Entry deleted.');
+                  const prev = [...events];
+                  setEvents((curr) => curr.filter((ev) => ev.id !== id));
+                  try {
+                    await deleteDoc(doc(db, 'events', id));
+                    notify('Entry deleted.');
+                  } catch {
+                    setEvents(prev);
+                    notify('Could not delete entry. Permission denied.');
+                  }
                 }}
               />
             )}
@@ -2292,14 +4800,66 @@ export default function App() {
                 activeThreadId={activeThreadId}
                 onSelectThread={setActiveThreadId}
                 authUid={user?.uid || null}
+                publicProfiles={publicProfiles}
+                onlineUserIds={onlineUserIds}
+                presenceMap={presenceMap}
+                typingByThread={typingByThread}
+                onTypingChange={handleTypingChange}
                 onOpenVerify={() => setVerifyModalOpen(true)}
                 onCreateThread={handleCreateThread}
+                onStartDirectChat={handleStartDirectChat}
                 onSendMessage={handleSendMessage}
+                onEditMessage={handleEditMessage}
+                onDeleteMessage={handleDeleteMessage}
+                onReactMessage={handleReactMessage}
+                onPinMessage={handlePinMessage}
+                onUpdateThreadMeta={handleUpdateThreadMeta}
+                onReportThread={(thread, reason) =>
+                  handleCreateReport('message', thread.id, thread.title, reason)
+                }
+                mutedThreadIds={notificationPreferences?.mutedThreadIds || []}
+                onToggleMuteThread={handleToggleMuteThread}
               />
             )}
 
             {activeNav === 'ai' && (
-              <FacepoiAiView activeUniversity={activeUniversity} profile={profile} />
+              <FacepoiAiView
+                activeUniversity={activeUniversity}
+                profile={profile}
+                authUid={user?.uid || null}
+                onAiTaskCompleted={(mode, summary) => {
+                  if (user?.uid) {
+                    void dispatchServerNotification({
+                      recipientId: user.uid,
+                      eventType: 'ai_task_completed',
+                      title: `FACEPOI Campus AI (${mode.replace('_', ' ')}) ready`,
+                      body: summary,
+                      senderName: 'FACEPOI Campus AI',
+                      targetType: 'ai',
+                      targetUniversityId: activeUniversity.id,
+                    });
+                  }
+                }}
+              />
+            )}
+
+            {activeNav === 'settings' && (
+              <SettingsView
+                profile={profile}
+                activeUniversity={activeUniversity}
+                onUpdateProfile={handleUpdateProfile}
+                onOpenVerify={() => setVerifyModalOpen(true)}
+                notificationPreferences={notificationPreferences}
+                onUpdateNotificationPreferences={handleUpdateNotificationPreferences}
+                deviceTokens={deviceTokens}
+                onRemoveDeviceToken={handleRemoveDeviceToken}
+                onRequestPushPermission={handleRequestPushPermission}
+                pushPermissionStatus={pushPermissionStatus}
+                onTestChime={playNotificationChime}
+                initialTab={settingsInitialTab}
+                presencePrivacy={presencePrivacy}
+                onUpdatePresencePrivacy={handleUpdatePresencePrivacy}
+              />
             )}
 
             {activeNav === 'resources' && (
@@ -2373,88 +4933,143 @@ export default function App() {
             )}
 
             {activeNav === 'notifications' && (
-              <div className="space-y-4">
-                <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Notifications</h1>
-                {notifications.length === 0 ? (
-                  <div className="bg-white dark:bg-[#0F1D33] border border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-8 text-center text-sm text-slate-500">
-                    No live notifications yet. Verification updates and alerts appear here in real time.
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    {notifications.map((n) => (
-                      <div
-                        key={n.id}
-                        className={`p-4 rounded-2xl border flex items-start justify-between gap-3 ${
-                          n.read
-                            ? 'bg-white dark:bg-[#0F1D33] border-slate-200 dark:border-slate-800'
-                            : 'bg-blue-50 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800'
-                        }`}
-                      >
-                        <div>
-                          <p className="text-sm font-bold text-slate-900 dark:text-white">{n.title}</p>
-                          <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">{n.body}</p>
-                          <p className="text-[11px] text-slate-400 mt-1">Channel: {n.channel} · {n.deliveryStatus}</p>
-                        </div>
-                        {!n.read && (
-                          <button
-                            type="button"
-                            onClick={() => updateDoc(doc(db, 'notifications', n.id), { read: true })}
-                            className="text-xs font-semibold text-[#2563EB] shrink-0"
-                          >
-                            Mark read
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <NotificationCenterView
+                notifications={notifications}
+                unreadCount={unreadCount}
+                onMarkAsRead={handleMarkAsRead}
+                onMarkAllAsRead={handleMarkAllAsRead}
+                onDeleteNotification={handleDeleteNotification}
+                onOpenItem={handleOpenNotificationItem}
+                onOpenSettings={() => {
+                  setSettingsInitialTab('notifications');
+                  navigateTo('settings');
+                }}
+                presenceMap={presenceMap}
+                publicProfiles={publicProfiles}
+              />
             )}
 
             {activeNav === 'profile' && (
               <div className="space-y-4 max-w-3xl mx-auto">
                 <div className="fb-card rounded-2xl overflow-hidden">
-                  <div className="relative h-40 sm:h-48 gradient-campus-hero overflow-hidden">
-                    {!lowBandwidth && (
+                  {/* Cover Photo Header */}
+                  <div className="relative h-44 sm:h-56 gradient-campus-hero overflow-hidden">
+                    {profile?.coverUrl || profile?.coverDataUrl ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProfileLightbox({
+                            src: profile.coverUrl || profile.coverDataUrl || '',
+                            alt: 'Cover Photo',
+                          })
+                        }
+                        className="w-full h-full block focus:outline-none"
+                      >
+                        <SafeImage
+                          src={profile.coverUrl || profile.coverDataUrl || ''}
+                          alt="Profile cover photo"
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
+                    ) : !lowBandwidth ? (
                       <img
                         src={MEDIA_ASSETS.heroCampus}
                         alt={activeUniversity.name}
                         className="w-full h-full object-cover opacity-55 mix-blend-luminosity"
                       />
+                    ) : null}
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#07152E]/80 via-[#07152E]/20 to-transparent pointer-events-none" />
+                    {user && (
+                      <div className="absolute bottom-3 right-3 z-20 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setProfileCropMode('cover')}
+                          className="h-8 px-3 rounded-lg bg-slate-950/75 hover:bg-slate-950 text-white text-xs font-semibold inline-flex items-center gap-1.5 backdrop-blur whitespace-nowrap shrink-0"
+                        >
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span>{profile?.coverUrl || profile?.coverDataUrl ? 'Change Cover' : 'Add Cover Photo'}</span>
+                        </button>
+                      </div>
                     )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-[#07152E]/80 via-[#07152E]/20 to-transparent" />
                   </div>
+
                   <div className="px-5 pb-5 -mt-12 relative z-10 space-y-4">
                     <div className="flex flex-wrap items-end justify-between gap-3">
                       <div className="flex items-end gap-3.5 min-w-0">
-                        <div className="w-24 h-24 rounded-full bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white border-4 border-white dark:border-[#141C2B] flex items-center justify-center text-2xl font-extrabold shadow-md shrink-0">
-                          {userInitials}
+                        <div className="relative shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const src = profile?.avatarUrl || profile?.avatarDataUrl;
+                              if (src) setProfileLightbox({ src, alt: profile?.fullName || 'Profile Photo' });
+                              else if (user) setProfileCropMode('avatar');
+                            }}
+                            className="w-24 h-24 rounded-full overflow-hidden bg-gradient-to-br from-[#07152E] to-[#1877F2] text-white border-4 border-white dark:border-[#141C2B] flex items-center justify-center text-2xl font-extrabold shadow-md"
+                          >
+                            {profile?.avatarUrl || profile?.avatarDataUrl ? (
+                              <SafeImage
+                                src={profile.avatarUrl || profile.avatarDataUrl || ''}
+                                alt={profile.fullName}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              userInitials
+                            )}
+                          </button>
+                          {user && (
+                            <button
+                              type="button"
+                              onClick={() => setProfileCropMode('avatar')}
+                              aria-label="Update profile photo"
+                              className="absolute bottom-0 right-0 w-8 h-8 rounded-full bg-[#1877F2] hover:bg-[#166FE5] text-white border-2 border-white dark:border-[#141C2B] flex items-center justify-center shadow"
+                            >
+                              <Camera className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                         <div className="pb-1 min-w-0">
-                          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5 leading-tight">
+                          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap leading-tight">
                             <span className="truncate">{profile?.fullName || user?.displayName || 'Guest Student'}</span>
+                            {isFounderOwnerAccount(profile) && <FounderBadge size="sm" />}
                             {profile?.verificationStatus === 'verified' && (
-                              <BadgeCheck className="w-5 h-5 text-[#1877F2] shrink-0" />
+                              <BadgeCheck className="w-5 h-5 text-[#1877F2] shrink-0" aria-label="Verified student" />
                             )}
                           </h1>
                           <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                            {user?.email || 'Not signed in'} · {activeUniversity.name}
+                            {isFounderOwnerAccount(profile)
+                              ? 'Founder, Owner and Developer · FACEPOI CAMPUS'
+                              : `${user?.email || 'Not signed in'} · ${activeUniversity.name}`}
                           </p>
+                          {profile?.bio && (
+                            <p className="text-xs text-slate-700 dark:text-slate-300 mt-1.5">{profile.bio}</p>
+                          )}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 pb-1">
+                      <div className="flex flex-wrap items-center gap-2 pb-1">
+                        {user && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSettingsInitialTab('profile');
+                              navigateTo('settings');
+                            }}
+                            className="h-9 px-3.5 rounded-xl bg-[#F0F2F5] dark:bg-[#1C2638] hover:bg-slate-200 dark:hover:bg-[#253249] text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+                          >
+                            Edit Profile
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setVerifyModalOpen(true)}
-                          className="h-9 px-4 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-semibold transition-colors"
+                          className="h-9 px-4 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
                         >
                           {user ? 'Update Verification' : 'Sign In / Verify'}
                         </button>
                         {user && (
                           <button
                             type="button"
-                            onClick={() => signOut(auth)}
-                            className="h-9 inline-flex items-center gap-1.5 px-3 rounded-xl bg-[#F0F2F5] dark:bg-[#1C2638] hover:bg-slate-200 dark:hover:bg-[#253249] text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                            onClick={handleSignOut}
+                            className="h-9 inline-flex items-center gap-1.5 px-3 rounded-xl bg-[#F0F2F5] dark:bg-[#1C2638] hover:bg-slate-200 dark:hover:bg-[#253249] text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0"
                           >
                             <LogOut className="w-3.5 h-3.5" /> Sign Out
                           </button>
@@ -2482,15 +5097,20 @@ export default function App() {
                           <strong className="text-slate-900 dark:text-white">{profile.level || '—'}</strong>
                         </div>
                         <div>
-                          <span className="text-slate-400 block mb-0.5">Category</span>
-                          <strong className="text-slate-900 dark:text-white">
-                            {profile.studentCategory ? profile.studentCategory.replace(/_/g, ' ') : 'Current student'}
+                          <span className="text-slate-400 block mb-0.5">
+                            {isFounderOwnerAccount(profile) ? 'Platform Role' : 'Matric No.'}
+                          </span>
+                          <strong className={isFounderOwnerAccount(profile) ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'}>
+                            {isFounderOwnerAccount(profile)
+                              ? 'Founder & Owner · FACEPOI CAMPUS'
+                              : profile.matricNumber || '—'}
                           </strong>
                         </div>
                         <div>
-                          <span className="text-slate-400 block mb-0.5">Admission Year</span>
+                          <span className="text-slate-400 block mb-0.5">Age / Birth Date</span>
                           <strong className="text-slate-900 dark:text-white">
-                            {profile.admissionYear || '—'}
+                            {profile.age ? `${profile.age} yrs` : '—'}
+                            {profile.birthDate ? ` · ${profile.birthDate}` : profile.birthYear ? ` (${profile.birthYear})` : ''}
                           </strong>
                         </div>
                       </div>
@@ -2513,6 +5133,37 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+
+                {profileCropMode && profile && (
+                  <ImageCropperModal
+                    open={Boolean(profileCropMode)}
+                    mode={profileCropMode}
+                    ownerId={profile.ownerId}
+                    onClose={() => setProfileCropMode(null)}
+                    onUploaded={async (uploadedUrl) => {
+                      if (profileCropMode === 'avatar') {
+                        await handleUpdateProfile({
+                          fullName: profile.fullName,
+                          avatarDataUrl: uploadedUrl,
+                          avatarUrl: uploadedUrl,
+                        });
+                      } else {
+                        await handleUpdateProfile({
+                          fullName: profile.fullName,
+                          coverDataUrl: uploadedUrl,
+                          coverUrl: uploadedUrl,
+                        });
+                      }
+                      setProfileCropMode(null);
+                    }}
+                  />
+                )}
+
+                <ImageLightbox
+                  src={profileLightbox?.src || null}
+                  alt={profileLightbox?.alt}
+                  onClose={() => setProfileLightbox(null)}
+                />
               </div>
             )}
 
@@ -2527,10 +5178,10 @@ export default function App() {
               <SupportView
                 onBack={() => navigateTo('home')}
                 onOpenPrivacy={() => navigateTo('privacy')}
-                authEmail={user?.emailVerified ? user.email : null}
-                authUid={user?.emailVerified ? user.uid : null}
+                authEmail={user ? user.email : null}
+                authUid={user ? user.uid : null}
                 onSubmitSupportRequest={
-                  user?.emailVerified
+                  user
                     ? async (req) => {
                         const docRef = await addDoc(collection(db, 'supportRequests'), {
                           ...req,
@@ -2546,40 +5197,42 @@ export default function App() {
             )}
 
             {/* Global Public Website Footer */}
-            <footer
-              className={`mt-10 pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500 dark:text-slate-400 ${
-                activeNav === 'home' ? 'xl:hidden' : ''
-              }`}
-            >
-              <span>
-                © {new Date().getFullYear()} <strong className="text-slate-700 dark:text-slate-200">FACEPOI CAMPUS</strong> · ONE PLATFORM. EVERY CAMPUS.
-              </span>
-              <div className="flex flex-wrap items-center gap-4">
-                <a
-                  href="/privacy-policy"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    navigateTo('privacy');
-                  }}
-                  className="hover:text-[#2563EB] font-medium"
-                >
-                  Privacy Policy
-                </a>
-                <a
-                  href="/support"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    navigateTo('support');
-                  }}
-                  className="hover:text-[#2563EB] font-medium"
-                >
-                  Support
-                </a>
-                <a href={`mailto:${PRIMARY_ADMIN_EMAIL}`} className="hover:text-[#2563EB]">
-                  {PRIMARY_ADMIN_EMAIL}
-                </a>
-              </div>
-            </footer>
+            {activeNav !== 'messages' && (
+              <footer
+                className={`mt-10 pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500 dark:text-slate-400 ${
+                  activeNav === 'home' ? 'xl:hidden' : ''
+                }`}
+              >
+                <span>
+                  © {new Date().getFullYear()} <strong className="text-slate-700 dark:text-slate-200">FACEPOI CAMPUS</strong> · ONE PLATFORM. EVERY CAMPUS.
+                </span>
+                <div className="flex flex-wrap items-center gap-4">
+                  <a
+                    href="/privacy-policy"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      navigateTo('privacy');
+                    }}
+                    className="hover:text-[#2563EB] font-medium"
+                  >
+                    Privacy Policy
+                  </a>
+                  <a
+                    href="/support"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      navigateTo('support');
+                    }}
+                    className="hover:text-[#2563EB] font-medium"
+                  >
+                    Support
+                  </a>
+                  <a href={`mailto:${PRIMARY_ADMIN_EMAIL}`} className="hover:text-[#2563EB]">
+                    {PRIMARY_ADMIN_EMAIL}
+                  </a>
+                </div>
+              </footer>
+            )}
           </main>
 
           {/* Right Contextual Rail (Home Feed Only) */}
@@ -2610,11 +5263,10 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   if (tab.id === 'create') {
-                    navigateTo('home');
-                    setComposerSignal((s) => s + 1);
-                  } else {
-                    navigateTo(tab.id);
+                    setEditingPost(null);
+                    setCreatePostPresetCategory(undefined);
                   }
+                  navigateTo(tab.id);
                 }}
                 className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold transition-colors ${
                   active ? 'text-[#1877F2]' : 'text-slate-500 dark:text-slate-400'
@@ -2637,12 +5289,36 @@ export default function App() {
           profile={profile}
           authUid={user?.uid || null}
           authEmail={user?.email || null}
+          emailVerified={Boolean(user?.emailVerified)}
+          onResendVerificationEmail={
+            user
+              ? async () => {
+                  await sendEmailVerification(user);
+                  notify(`Verification email sent to ${user.email}`);
+                }
+              : undefined
+          }
+          onReloadUser={
+            user
+              ? async () => {
+                  await user.reload();
+                  notify('Account status refreshed.');
+                }
+              : undefined
+          }
           onSignInGoogle={handleGoogleSignIn}
           onEmailAuth={handleEmailAuth}
           onCheckDuplicateIdentity={handleCheckDuplicateIdentity}
           onSubmitVerification={handleSubmitVerification}
           onOpenPrivacy={() => navigateTo('privacy')}
           onOpenSupport={() => navigateTo('support')}
+        />
+
+        <NotificationToastContainer
+          toasts={floatingToasts}
+          onDismiss={(id) => setFloatingToasts((prev) => prev.filter((t) => t.id !== id))}
+          onOpenItem={handleOpenNotificationItem}
+          publicProfiles={publicProfiles}
         />
 
         {toast && (

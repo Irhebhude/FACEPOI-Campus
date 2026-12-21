@@ -291,6 +291,71 @@ export function getGeminiClientFromEnv(env: NodeJS.ProcessEnv): GoogleGenAI | nu
   });
 }
 
+export async function executeGeminiStreamingAi(options: {
+  env: NodeJS.ProcessEnv;
+  prompt: string;
+  systemInstruction: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+  signal?: AbortSignal;
+  onToken: (chunk: string) => void;
+}): Promise<{ text: string; latencyMs: number }> {
+  const ai = getGeminiClientFromEnv(options.env);
+  if (!ai) throw new Error('AI_PRIMARY_UNCONFIGURED');
+  const t0 = Date.now();
+  const models = ['gemini-helium', 'gemini-3.5-flash-lite'] as const;
+  const inputPayload = options.imageBase64 && options.imageMimeType
+    ? [
+        { type: 'text' as const, text: options.prompt },
+        { type: 'image' as const, data: options.imageBase64, mime_type: options.imageMimeType },
+      ]
+    : options.prompt;
+
+  let lastErr: unknown;
+  for (const model of models) {
+    if (options.signal?.aborted) {
+      throw new Error('ABORTED');
+    }
+    try {
+      const stream = await ai.interactions.create(
+        {
+          model,
+          input: inputPayload,
+          system_instruction: options.systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          stream: true,
+        },
+        options.signal ? { signal: options.signal } : undefined
+      );
+      let fullText = '';
+      for await (const event of stream) {
+        if (options.signal?.aborted) {
+          throw new Error('ABORTED');
+        }
+        if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+          fullText += event.delta.text;
+          options.onToken(event.delta.text);
+        }
+      }
+      const trimmed = fullText.trim();
+      if (!trimmed) throw new Error('Empty streaming response');
+      return { text: trimmed, latencyMs: Date.now() - t0 };
+    } catch (err) {
+      lastErr = err;
+      if (options.signal?.aborted || (err instanceof Error && err.message === 'ABORTED')) {
+        throw err;
+      }
+      const status = (err as { statusCode?: number; status?: number }).statusCode || (err as { status?: number }).status;
+      if (status === 429 || status === 503 || status === 404) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Primary AI streaming unavailable');
+}
+
 export const PROVIDER_ADAPTERS: Record<string, ProviderAdapter> = {
   // ==================== 1. AI LANGUAGE MODELS ====================
   'gemini-llm': {

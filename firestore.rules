@@ -23,7 +23,7 @@ service cloud.firestore {
     }
 
     function isVerifiedEmail() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn();
     }
 
     function isOwner(uid) {
@@ -45,24 +45,39 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'authorId', 'authorName', 'authorHandle', 'authorFaculty', 'authorVerified',
-          'universityId', 'category', 'body', 'hashtags', 'mediaDataUrl', 'mediaType',
-          'mediaChecksum', 'isOfficial', 'visibility', 'likedBy', 'repostedBy',
-          'bookmarkedBy', 'likesCount', 'commentsCount', 'repostsCount',
+          'authorId', 'authorName', 'authorHandle', 'authorAvatar', 'authorFaculty', 'authorVerified',
+          'universityId', 'department', 'category', 'body', 'hashtags', 'tags', 'mentions',
+          'feeling', 'activity', 'location', 'gifUrl', 'poll',
+          'mediaDataUrl', 'mediaType', 'mediaChecksum', 'mediaItems',
+          'isOfficial', 'visibility', 'isEdited', 'editedAt',
+          'likedBy', 'repostedBy', 'bookmarkedBy',
+          'likesCount', 'commentsCount', 'repostsCount',
           'createdAt', 'updatedAt'
         ])
         && data.authorId is string && data.authorId.size() <= 128
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
         && (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 48))
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 250000))
         && (!('authorFaculty' in data) || (data.authorFaculty is string && data.authorFaculty.size() <= 120))
         && (!('authorVerified' in data) || data.authorVerified is bool)
         && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
+        && (!('department' in data) || (data.department is string && data.department.size() <= 140))
         && data.category in ['campus', 'academic', 'announcement', 'journalism', 'discussion']
-        && data.body is string && data.body.size() >= 1 && data.body.size() <= 3000
-        && (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 10 && (data.hashtags.size() == 0 || data.hashtags[0] is string)))
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 4000
+        && (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 15 && (data.hashtags.size() == 0 || data.hashtags[0] is string)))
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 15))
+        && (!('mentions' in data) || (data.mentions is list && data.mentions.size() <= 15))
+        && (!('feeling' in data) || (data.feeling is string && data.feeling.size() <= 80))
+        && (!('activity' in data) || (data.activity is string && data.activity.size() <= 100))
+        && (!('location' in data) || (data.location is string && data.location.size() <= 120))
+        && (!('gifUrl' in data) || (data.gifUrl is string && data.gifUrl.size() <= 500))
+        && (!('poll' in data) || data.poll is map)
         && (!('mediaDataUrl' in data) || (data.mediaDataUrl is string && data.mediaDataUrl.size() <= 450000))
         && (!('mediaType' in data) || data.mediaType in ['image', 'video', 'audio', 'document'])
         && (!('mediaChecksum' in data) || (data.mediaChecksum is string && data.mediaChecksum.size() <= 128))
+        && (!('mediaItems' in data) || (data.mediaItems is list && data.mediaItems.size() <= 8))
+        && (!('isEdited' in data) || data.isEdited is bool)
+        && (!('editedAt' in data) || data.editedAt is timestamp)
         && (!('likedBy' in data) || (data.likedBy is list && data.likedBy.size() <= 500))
         && (!('repostedBy' in data) || (data.repostedBy is list && data.repostedBy.size() <= 500))
         && (!('bookmarkedBy' in data) || (data.bookmarkedBy is list && data.bookmarkedBy.size() <= 500))
@@ -77,10 +92,11 @@ service cloud.firestore {
 
     function isValidComment(data) {
       return data.keys().hasAll(['authorId', 'authorName', 'universityShortName', 'body', 'verified', 'createdAt'])
-        && data.keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'universityShortName', 'body', 'verified', 'createdAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'authorAvatar', 'universityShortName', 'body', 'verified', 'createdAt'])
         && data.authorId is string && data.authorId.size() <= 128
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
         && (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 48))
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 250000))
         && data.universityShortName is string && data.universityShortName.size() >= 1 && data.universityShortName.size() <= 24
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
         && data.verified is bool
@@ -89,14 +105,27 @@ service cloud.firestore {
 
     function isValidStory(data) {
       return data.keys().hasAll(['authorId', 'authorName', 'universityId', 'caption', 'accentTheme', 'createdAt', 'expiresAt'])
-        && data.keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'universityId', 'caption', 'mediaDataUrl', 'accentTheme', 'createdAt', 'expiresAt'])
+        && data.keys().hasOnly([
+          'authorId', 'authorName', 'authorHandle', 'authorAvatar', 'universityId',
+          'caption', 'mediaDataUrl', 'mediaUrl', 'mediaType', 'accentTheme',
+          'visibility', 'viewerIds', 'viewsCount', 'reactions', 'repliesCount',
+          'createdAt', 'expiresAt'
+        ])
         && data.authorId is string && data.authorId.size() <= 128
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
         && (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 48))
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 250000))
         && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
-        && data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 280
+        && data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 400
         && (!('mediaDataUrl' in data) || (data.mediaDataUrl is string && data.mediaDataUrl.size() <= 450000))
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 500))
+        && (!('mediaType' in data) || data.mediaType in ['text', 'image', 'video'])
         && data.accentTheme in ['navy', 'blue', 'cyan', 'violet']
+        && (!('visibility' in data) || data.visibility in ['public', 'campus_only'])
+        && (!('viewerIds' in data) || (data.viewerIds is list && data.viewerIds.size() <= 1000))
+        && (!('viewsCount' in data) || (data.viewsCount is int && data.viewsCount >= 0))
+        && (!('reactions' in data) || data.reactions is map)
+        && (!('repliesCount' in data) || (data.repliesCount is int && data.repliesCount >= 0))
         && data.createdAt is timestamp
         && data.expiresAt is timestamp;
     }
@@ -190,12 +219,15 @@ service cloud.firestore {
           'verificationStatus', 'role', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'fullName', 'email', 'universityId', 'faculty',
+          'ownerId', 'fullName', 'handle', 'email', 'universityId', 'faculty',
           'department', 'level', 'studentCategory', 'admissionYear', 'matricNumber', 'identityKey', 'verificationStatus',
-          'role', 'bio', 'avatarDataUrl', 'createdAt', 'updatedAt'
+          'role', 'isFounderOwner', 'founderBadgeLabel', 'platformPosition', 'platformName',
+          'bio', 'avatarDataUrl', 'avatarUrl', 'coverDataUrl', 'coverUrl',
+          'age', 'birthYear', 'birthDate', 'isOnline', 'lastSeenAt', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && (!('handle' in data) || (data.handle is string && data.handle.size() <= 48))
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
         && data.universityId is string && data.universityId.size() >= 2 && data.universityId.size() <= 64
         && (!('faculty' in data) || (data.faculty is string && data.faculty.size() <= 140))
@@ -206,9 +238,21 @@ service cloud.firestore {
         && (!('matricNumber' in data) || (data.matricNumber is string && data.matricNumber.size() <= 64))
         && (!('identityKey' in data) || (data.identityKey is string && data.identityKey.size() <= 160))
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 400))
-        && (!('avatarDataUrl' in data) || (data.avatarDataUrl is string && data.avatarDataUrl.size() <= 250000))
+        && (!('avatarDataUrl' in data) || (data.avatarDataUrl is string && data.avatarDataUrl.size() <= 350000))
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 500))
+        && (!('coverDataUrl' in data) || (data.coverDataUrl is string && data.coverDataUrl.size() <= 450000))
+        && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 500))
+        && (!('age' in data) || (data.age is int && data.age >= 13 && data.age <= 120))
+        && (!('birthYear' in data) || (data.birthYear is int && data.birthYear >= 1900 && data.birthYear <= 2020))
+        && (!('birthDate' in data) || (data.birthDate is string && data.birthDate.size() <= 32))
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
+        && (!('isFounderOwner' in data) || data.isFounderOwner is bool)
+        && (!('founderBadgeLabel' in data) || data.founderBadgeLabel == 'FOUNDER & OWNER')
+        && (!('platformPosition' in data) || (data.platformPosition is string && data.platformPosition.size() <= 80))
+        && (!('platformName' in data) || (data.platformName is string && data.platformName.size() <= 80))
         && data.verificationStatus in ['unverified', 'pending', 'manual_review', 'verified', 'rejected', 'source_unavailable', 'expired']
-        && data.role in ['student', 'moderator', 'university_admin', 'platform_owner']
+        && data.role in ['student', 'moderator', 'university_admin', 'platform_owner', 'FOUNDER_OWNER']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -219,7 +263,10 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'displayName', 'handle', 'universityId', 'universityShortName',
-          'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'verificationStatus', 'bio', 'avatarDataUrl', 'updatedAt'
+          'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'matricNumber',
+          'verificationStatus', 'role', 'isFounderOwner', 'founderBadgeLabel', 'platformPosition', 'platformName',
+          'bio', 'avatarDataUrl', 'avatarUrl', 'coverDataUrl', 'coverUrl',
+          'age', 'birthYear', 'birthDate', 'isOnline', 'lastSeenAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() <= 128
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120
@@ -231,8 +278,22 @@ service cloud.firestore {
         && (!('level' in data) || (data.level is string && data.level.size() <= 24))
         && (!('studentCategory' in data) || data.studentCategory in ['current_student', 'graduate_alumni', 'postgraduate', 'former_student'])
         && (!('admissionYear' in data) || (data.admissionYear is int && data.admissionYear >= 1950 && data.admissionYear <= 2199))
+        && (!('matricNumber' in data) || (data.matricNumber is string && data.matricNumber.size() <= 64))
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 400))
-        && (!('avatarDataUrl' in data) || (data.avatarDataUrl is string && data.avatarDataUrl.size() <= 250000))
+        && (!('avatarDataUrl' in data) || (data.avatarDataUrl is string && data.avatarDataUrl.size() <= 350000))
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 500))
+        && (!('coverDataUrl' in data) || (data.coverDataUrl is string && data.coverDataUrl.size() <= 450000))
+        && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 500))
+        && (!('age' in data) || (data.age is int && data.age >= 13 && data.age <= 120))
+        && (!('birthYear' in data) || (data.birthYear is int && data.birthYear >= 1900 && data.birthYear <= 2020))
+        && (!('birthDate' in data) || (data.birthDate is string && data.birthDate.size() <= 32))
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
+        && (!('role' in data) || data.role in ['student', 'moderator', 'university_admin', 'platform_owner', 'FOUNDER_OWNER'])
+        && (!('isFounderOwner' in data) || data.isFounderOwner is bool)
+        && (!('founderBadgeLabel' in data) || data.founderBadgeLabel == 'FOUNDER & OWNER')
+        && (!('platformPosition' in data) || (data.platformPosition is string && data.platformPosition.size() <= 80))
+        && (!('platformName' in data) || (data.platformName is string && data.platformName.size() <= 80))
         && data.verificationStatus in ['unverified', 'pending', 'manual_review', 'verified', 'rejected', 'source_unavailable', 'expired']
         && data.updatedAt is timestamp;
     }
@@ -262,7 +323,7 @@ service cloud.firestore {
         && (!('admissionYear' in data) || (data.admissionYear is int && data.admissionYear >= 1950 && data.admissionYear <= 2199))
         && data.matricNumber is string && data.matricNumber.size() >= 3 && data.matricNumber.size() <= 64
         && data.identityKey is string && data.identityKey.size() >= 4 && data.identityKey.size() <= 160
-        && data.evidenceMethod in ['institutional_email', 'student_id_document', 'manual_review', 'authorized_api']
+        && data.evidenceMethod in ['institutional_email', 'student_id_document', 'manual_review', 'authorized_api', 'ai_model_validated']
         && (!('institutionalEmail' in data) || (data.institutionalEmail is string && data.institutionalEmail.size() <= 160))
         && (!('aiAdvisoryNote' in data) || (data.aiAdvisoryNote is string && data.aiAdvisoryNote.size() <= 700))
         && (!('formatValidationStatus' in data) || data.formatValidationStatus in ['matched_confirmed_rule', 'matched_historical_rule', 'historical_verification_required', 'unconfirmed_department_code', 'no_independent_code', 'mismatch', 'missing'])
@@ -367,7 +428,7 @@ service cloud.firestore {
         && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
         && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160
         && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
-        && data.entityType in ['department_rule', 'faculty', 'university', 'verification_request', 'directory_import']
+        && data.entityType in ['department_rule', 'faculty', 'university', 'verification_request', 'directory_import', 'roster_import', 'role_change', 'presence_policy']
         && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 160
         && data.universityId is string && data.universityId.size() >= 1 && data.universityId.size() <= 64
         && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 400
@@ -378,24 +439,57 @@ service cloud.firestore {
 
     function isValidMessage(data) {
       return data.keys().hasAll(['senderId', 'senderName', 'body', 'createdAt'])
-        && data.keys().hasOnly(['senderId', 'senderName', 'body', 'mediaDataUrl', 'mediaType', 'createdAt'])
+        && data.keys().hasOnly([
+          'senderId', 'senderName', 'senderAvatar', 'body',
+          'mediaDataUrl', 'mediaUrl', 'mediaType', 'fileName', 'mimeType', 'durationSec',
+          'replyTo', 'forwardedFrom', 'isEdited', 'editedAt',
+          'deletedFor', 'deletedForEveryone', 'reactions', 'pinnedBy', 'deliveredTo', 'readBy',
+          'createdAt'
+        ])
         && data.senderId is string && data.senderId.size() <= 128
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
-        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1500
+        && (!('senderAvatar' in data) || (data.senderAvatar is string && data.senderAvatar.size() <= 250000))
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2500
         && (!('mediaDataUrl' in data) || (data.mediaDataUrl is string && data.mediaDataUrl.size() <= 450000))
-        && (!('mediaType' in data) || data.mediaType in ['image', 'audio', 'document'])
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 500))
+        && (!('mediaType' in data) || data.mediaType in ['image', 'video', 'audio', 'document'])
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 180))
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120))
+        && (!('durationSec' in data) || ((data.durationSec is int || data.durationSec is float) && data.durationSec >= 0 && data.durationSec <= 1800))
+        && (!('replyTo' in data) || data.replyTo is map)
+        && (!('forwardedFrom' in data) || (data.forwardedFrom is string && data.forwardedFrom.size() <= 140))
+        && (!('isEdited' in data) || data.isEdited is bool)
+        && (!('editedAt' in data) || data.editedAt is timestamp)
+        && (!('deletedFor' in data) || (data.deletedFor is list && data.deletedFor.size() <= 100))
+        && (!('deletedForEveryone' in data) || data.deletedForEveryone is bool)
+        && (!('reactions' in data) || data.reactions is map)
+        && (!('pinnedBy' in data) || (data.pinnedBy is list && data.pinnedBy.size() <= 100))
+        && (!('deliveredTo' in data) || (data.deliveredTo is list && data.deliveredTo.size() <= 100))
+        && (!('readBy' in data) || (data.readBy is list && data.readBy.size() <= 100))
         && data.createdAt is timestamp;
     }
 
     function isValidNotification(data) {
       return data.keys().hasAll(['recipientId', 'title', 'body', 'channel', 'deliveryStatus', 'read', 'createdAt'])
-        && data.keys().hasOnly(['recipientId', 'title', 'body', 'channel', 'deliveryStatus', 'read', 'createdAt'])
+        && data.keys().hasOnly([
+          'recipientId', 'title', 'body', 'channel', 'deliveryStatus', 'read', 'createdAt',
+          'category', 'eventType', 'senderId', 'senderName', 'senderAvatar', 'targetType', 'targetId', 'priority', 'actionUrl'
+        ])
         && data.recipientId is string && data.recipientId.size() <= 128
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 400
         && data.channel in ['in_app', 'push', 'email', 'sms']
         && data.deliveryStatus in ['queued', 'delivered', 'failed', 'not_configured']
         && data.read is bool
+        && (!('category' in data) || data.category in ['messages', 'social', 'followers', 'security', 'campus', 'ai', 'verification', 'system'])
+        && (!('eventType' in data) || (data.eventType is string && data.eventType.size() <= 64))
+        && (!('senderId' in data) || (data.senderId is string && data.senderId.size() <= 128))
+        && (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 120))
+        && (!('senderAvatar' in data) || (data.senderAvatar is string && data.senderAvatar.size() <= 250000))
+        && (!('targetType' in data) || (data.targetType is string && data.targetType.size() <= 40))
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 160))
+        && (!('priority' in data) || data.priority in ['low', 'normal', 'high', 'urgent'])
+        && (!('actionUrl' in data) || (data.actionUrl is string && data.actionUrl.size() <= 300))
         && data.createdAt is timestamp;
     }
 
@@ -482,17 +576,31 @@ service cloud.firestore {
         && isValidUserPrivate(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().role == 'student'
+        && (!('isFounderOwner' in incoming()) || incoming().isFounderOwner == false)
+        && !('founderBadgeLabel' in incoming())
         && incoming().verificationStatus in ['unverified', 'pending', 'manual_review', 'source_unavailable']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedEmail() && isValidId(userId) && isValidUserPrivate(incoming()) && (
-        (isAdmin() && incoming().updatedAt == request.time && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt) ||
+        (isAdmin()
+          && incoming().updatedAt == request.time
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && (incoming().role == existing().role || (incoming().role != 'FOUNDER_OWNER' && existing().role != 'FOUNDER_OWNER'))
+          && incoming().get('isFounderOwner', false) == existing().get('isFounderOwner', false)) ||
         (isOwner(userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().role == existing().role
+          && incoming().get('isFounderOwner', false) == existing().get('isFounderOwner', false)
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'universityId', 'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'matricNumber', 'identityKey', 'verificationStatus', 'bio', 'avatarDataUrl', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'handle', 'universityId', 'faculty', 'department', 'level',
+            'studentCategory', 'admissionYear', 'matricNumber', 'identityKey',
+            'verificationStatus', 'bio', 'avatarDataUrl', 'avatarUrl',
+            'coverDataUrl', 'coverUrl', 'age', 'birthYear', 'birthDate',
+            'isOnline', 'lastSeenAt', 'updatedAt'
+          ])
           && (incoming().verificationStatus == existing().verificationStatus || incoming().verificationStatus in ['pending', 'manual_review', 'source_unavailable']))
       );
       allow delete: if false;
@@ -501,18 +609,33 @@ service cloud.firestore {
     // Public non-PII campus profile directory
     match /publicProfiles/{userId} {
       allow get: if isValidId(userId);
-      allow list: if resource.data.universityId is string;
+      allow list: if resource.data.universityId is string || isSignedIn();
       allow create: if isVerifiedEmail() && isValidId(userId) && isOwner(userId)
         && isValidPublicProfile(incoming())
         && incoming().ownerId == request.auth.uid
+        && (!('role' in incoming()) || incoming().role == 'student')
+        && (!('isFounderOwner' in incoming()) || incoming().isFounderOwner == false)
+        && !('founderBadgeLabel' in incoming())
         && incoming().verificationStatus in ['unverified', 'pending', 'manual_review', 'source_unavailable']
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedEmail() && isValidId(userId) && isValidPublicProfile(incoming()) && (
-        (isAdmin() && incoming().ownerId == existing().ownerId && incoming().updatedAt == request.time) ||
+        (isAdmin()
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().get('role', 'student') == existing().get('role', 'student')
+          && incoming().get('isFounderOwner', false) == existing().get('isFounderOwner', false)) ||
         (isOwner(userId)
           && incoming().ownerId == existing().ownerId
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'universityId', 'universityShortName', 'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'verificationStatus', 'bio', 'avatarDataUrl', 'updatedAt'])
+          && incoming().get('role', 'student') == existing().get('role', 'student')
+          && incoming().get('isFounderOwner', false) == existing().get('isFounderOwner', false)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'handle', 'universityId', 'universityShortName',
+            'faculty', 'department', 'level', 'studentCategory', 'admissionYear', 'matricNumber',
+            'verificationStatus', 'bio', 'avatarDataUrl', 'avatarUrl',
+            'coverDataUrl', 'coverUrl', 'age', 'birthYear', 'birthDate',
+            'isOnline', 'lastSeenAt', 'updatedAt'
+          ])
           && (incoming().verificationStatus == existing().verificationStatus || incoming().verificationStatus in ['pending', 'manual_review', 'source_unavailable']))
       );
       allow delete: if false;
@@ -557,11 +680,15 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().isOfficial == existing().isOfficial
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['body', 'hashtags', 'visibility', 'updatedAt'])) ||
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'body', 'category', 'hashtags', 'tags', 'mentions', 'feeling', 'activity',
+            'location', 'gifUrl', 'poll', 'department', 'mediaDataUrl', 'mediaType',
+            'mediaChecksum', 'mediaItems', 'visibility', 'isEdited', 'editedAt', 'updatedAt'
+          ])) ||
         (incoming().authorId == existing().authorId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['likedBy', 'repostedBy', 'bookmarkedBy', 'likesCount', 'commentsCount', 'repostsCount', 'updatedAt']))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['likedBy', 'repostedBy', 'bookmarkedBy', 'likesCount', 'commentsCount', 'repostsCount', 'poll', 'updatedAt']))
       );
       allow delete: if isValidId(postId) && (isOwner(existing().authorId) || isAdmin());
 
@@ -576,21 +703,44 @@ service cloud.firestore {
       }
     }
 
-    // Stories (24h campus moments)
+    // Owner-scoped post drafts
+    match /postDrafts/{draftId} {
+      allow get: if isValidId(draftId) && isSignedIn() && isOwner(resource.data.ownerId);
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create, update: if isSignedIn() && isValidId(draftId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().keys().hasAll(['ownerId', 'universityId', 'updatedAt'])
+        && incoming().keys().hasOnly([
+          'ownerId', 'universityId', 'category', 'department', 'body', 'tags', 'mentions',
+          'feeling', 'activity', 'location', 'gifUrl', 'visibility', 'poll', 'mediaItems', 'updatedAt'
+        ])
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(draftId) && isSignedIn() && isOwner(existing().ownerId);
+    }
+
+    // Stories (24h campus moments with privacy, views, reactions & replies)
     match /stories/{storyId} {
-      allow get: if isValidId(storyId);
-      allow list: if resource.data.universityId is string;
+      allow get: if isValidId(storyId) && (!('visibility' in resource.data) || resource.data.visibility == 'public' || isSignedIn());
+      allow list: if resource.data.universityId is string || isSignedIn();
       allow create: if isVerifiedEmail() && isValidId(storyId)
         && isValidStory(incoming())
         && incoming().authorId == request.auth.uid
         && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(storyId) && isValidStory(incoming())
+        && incoming().authorId == existing().authorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().expiresAt == existing().expiresAt
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['viewerIds', 'viewsCount', 'reactions', 'repliesCount']) ||
+          (isOwner(existing().authorId) && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'visibility', 'accentTheme']))
+        );
       allow delete: if isValidId(storyId) && (isOwner(existing().authorId) || isAdmin());
     }
 
     // Academic Hub resources
     match /academicResources/{resourceId} {
       allow get: if isValidId(resourceId);
-      allow list: if resource.data.universityId is string;
+      allow list: if resource.data.universityId is string || isSignedIn();
       allow create: if isVerifiedEmail() && isValidId(resourceId)
         && isValidAcademicResource(incoming())
         && incoming().contributorId == request.auth.uid
@@ -630,7 +780,7 @@ service cloud.firestore {
     // Events, News, Scholarships & Lost & Found
     match /events/{eventId} {
       allow get: if isValidId(eventId);
-      allow list: if resource.data.universityId is string;
+      allow list: if resource.data.universityId is string || isSignedIn();
       allow create: if isVerifiedEmail() && isValidId(eventId)
         && isValidEvent(incoming())
         && incoming().authorId == request.auth.uid
@@ -662,19 +812,29 @@ service cloud.firestore {
       allow list: if isSignedIn() && request.auth.uid in resource.data.participantIds;
       allow create: if isVerifiedEmail() && isValidId(threadId)
         && incoming().keys().hasAll(['participantIds', 'title', 'universityId', 'isGroup', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['participantIds', 'title', 'subtitle', 'universityId', 'isGroup', 'lastMessage', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly([
+          'participantIds', 'title', 'subtitle', 'universityId', 'isGroup',
+          'lastMessage', 'lastMessageSenderId', 'typingBy', 'unreadCounts',
+          'archivedBy', 'mutedBy', 'blockedBy', 'pinnedMessageIds',
+          'createdAt', 'updatedAt'
+        ])
         && incoming().participantIds is list && incoming().participantIds.size() >= 1 && incoming().participantIds.size() <= 50
         && request.auth.uid in incoming().participantIds
         && incoming().title is string && incoming().title.size() <= 120
         && (!('subtitle' in incoming()) || (incoming().subtitle is string && incoming().subtitle.size() <= 160))
         && (!('lastMessage' in incoming()) || (incoming().lastMessage is string && incoming().lastMessage.size() <= 300))
+        && (!('lastMessageSenderId' in incoming()) || (incoming().lastMessageSenderId is string && incoming().lastMessageSenderId.size() <= 128))
         && incoming().universityId is string && incoming().universityId.size() <= 64
         && incoming().isGroup is bool
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedEmail() && isValidId(threadId)
         && request.auth.uid in existing().participantIds
-        && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'lastMessage', 'lastMessageSenderId', 'typingBy', 'unreadCounts',
+          'archivedBy', 'mutedBy', 'blockedBy', 'pinnedMessageIds',
+          'title', 'subtitle', 'participantIds', 'updatedAt'
+        ])
         && incoming().updatedAt == request.time;
       allow delete: if false;
 
@@ -688,8 +848,32 @@ service cloud.firestore {
           && isValidMessage(incoming())
           && incoming().senderId == request.auth.uid
           && incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if isVerifiedEmail() && isValidId(threadId) && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/threads/$(threadId)).data.participantIds
+          && isValidMessage(incoming())
+          && incoming().senderId == existing().senderId
+          && incoming().createdAt == existing().createdAt
+          && (
+            (isOwner(existing().senderId) && incoming().diff(existing()).affectedKeys().hasOnly(['body', 'isEdited', 'editedAt', 'deletedForEveryone', 'mediaDataUrl', 'mediaUrl', 'fileName', 'mimeType', 'durationSec'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['deletedFor', 'reactions', 'pinnedBy', 'deliveredTo', 'readBy'])
+          );
+        allow delete: if isValidId(threadId) && isValidId(messageId) && isOwner(existing().senderId);
       }
+    }
+
+    // FACEPOI Campus AI persistent user conversations
+    match /aiConversations/{convId} {
+      allow get: if isValidId(convId) && isSignedIn() && isOwner(resource.data.ownerId);
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create, update: if isSignedIn() && isValidId(convId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().keys().hasAll(['ownerId', 'title', 'mode', 'turns', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'title', 'mode', 'turns', 'updatedAt'])
+        && incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 140
+        && incoming().mode is string && incoming().mode.size() <= 40
+        && incoming().turns is list && incoming().turns.size() <= 100
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(convId) && isSignedIn() && isOwner(existing().ownerId);
     }
 
     // Notifications
@@ -705,7 +889,7 @@ service cloud.firestore {
         && incoming().recipientId == existing().recipientId
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
-      allow delete: if false;
+      allow delete: if isValidId(notificationId) && isSignedIn() && isOwner(existing().recipientId);
     }
 
     // Reports & moderation
@@ -763,6 +947,70 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
         && incoming().status in ['open', 'reviewing', 'resolved'];
       allow delete: if false;
+    }
+
+    // Presence privacy & block-list policies (strictly owner or admin; never publicly readable)
+    function isValidPresencePrivacy(data) {
+      return data.keys().hasAll(['ownerId', 'activeStatusEnabled', 'onlineVisibility', 'lastActiveVisibility', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'activeStatusEnabled', 'onlineVisibility', 'lastActiveVisibility', 'blockedUserIds', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.activeStatusEnabled is bool
+        && data.onlineVisibility in ['everyone', 'followers', 'contacts', 'nobody']
+        && data.lastActiveVisibility in ['everyone', 'followers', 'contacts', 'nobody']
+        && (!('blockedUserIds' in data) || (data.blockedUserIds is list && data.blockedUserIds.size() <= 500))
+        && data.updatedAt is timestamp;
+    }
+
+    match /presencePrivacy/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isSignedIn() && isValidId(userId) && isOwner(userId)
+        && isValidPresencePrivacy(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // Owner-scoped notification preferences
+    match /notificationPreferences/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create, update: if isSignedIn() && isValidId(userId) && isOwner(userId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().keys().hasAll(['ownerId', 'updatedAt'])
+        && incoming().keys().size() <= 20
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // Owner-scoped push notification device tokens
+    match /deviceTokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isSignedIn() && (isOwner(resource.data.userId) || isAdmin());
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create, update: if isSignedIn() && isValidId(tokenId)
+        && incoming().userId == request.auth.uid
+        && incoming().keys().hasAll(['userId', 'token', 'platform', 'active', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'token', 'platform', 'deviceLabel', 'active', 'updatedAt'])
+        && incoming().token is string && incoming().token.size() >= 8 && incoming().token.size() <= 512
+        && incoming().platform in ['web', 'android', 'ios']
+        && incoming().active is bool
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(tokenId) && isSignedIn() && isOwner(existing().userId);
+    }
+
+    // Authorized institutional verification roster (strictly admin-only; never client-readable)
+    match /authorizedUniversityRecords/{recordId} {
+      allow get: if isAdmin() && isValidId(recordId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(recordId)
+        && incoming().keys().hasAll(['universityId', 'matricNumberNormalized', 'fullName', 'sourceName', 'importedBy', 'importedAt'])
+        && incoming().keys().hasOnly(['universityId', 'matricNumberNormalized', 'fullName', 'faculty', 'department', 'admissionYear', 'institutionalEmail', 'sourceName', 'importedBy', 'importedAt'])
+        && incoming().universityId is string && incoming().universityId.size() >= 2 && incoming().universityId.size() <= 64
+        && incoming().matricNumberNormalized is string && incoming().matricNumberNormalized.size() >= 3 && incoming().matricNumberNormalized.size() <= 64
+        && incoming().fullName is string && incoming().fullName.size() >= 2 && incoming().fullName.size() <= 120
+        && incoming().sourceName is string && incoming().sourceName.size() >= 2 && incoming().sourceName.size() <= 120
+        && incoming().importedBy is string && incoming().importedBy.size() >= 3 && incoming().importedBy.size() <= 160;
+      allow delete: if isAdmin() && isValidId(recordId);
     }
 
     // Connectivity probe

@@ -863,6 +863,8 @@ export function determineInitialVerificationStatus(params: {
   hasDuplicateIdentity: boolean;
   studentCategory?: StudentCategory;
   admissionYear?: number | string | null;
+  authoritativeRecordMatched?: boolean;
+  authoritativeSourceName?: string;
 }): InitialVerificationDecision {
   if (params.hasDuplicateIdentity) {
     return {
@@ -871,39 +873,48 @@ export function determineInitialVerificationStatus(params: {
     };
   }
 
+  if (params.authoritativeRecordMatched) {
+    return {
+      status: 'verified',
+      rationale: `Identity confirmed automatically against authorized university records${
+        params.authoritativeSourceName ? ` (${params.authoritativeSourceName})` : ''
+      }.`,
+    };
+  }
+
   if (params.formatStatus === 'historical_verification_required') {
     const yearNote = params.admissionYear ? ` (admission year ${params.admissionYear})` : '';
     return {
       status: 'manual_review',
-      rationale: `Historical student record — verification required${yearNote}. Older admission years are accepted across ${params.university.shortName}; queued safely for authorized manual review.`,
+      rationale: `Historical student record — verification required${yearNote}. Older admission years are welcome across ${params.university.shortName}; queued for authorized administrator review.`,
     };
   }
 
   if (params.formatStatus === 'unconfirmed_department_code') {
     return {
       status: 'manual_review',
-      rationale: `Official Code Pending Verification. Department code is not yet confirmed for ${params.university.shortName}; registration allowed and queued safely for manual identity verification.`,
+      rationale: `Department code pending official confirmation for ${params.university.shortName}. Your registration is saved and queued for authorized administrator review.`,
     };
   }
 
   if (params.formatStatus === 'no_independent_code') {
     return {
       status: 'manual_review',
-      rationale: `Department has no independently assigned matriculation code for ${params.university.shortName}; registration allowed and queued safely for manual identity verification.`,
+      rationale: `Department has no independently assigned matriculation code for ${params.university.shortName}. Your registration is saved and queued for authorized administrator review.`,
     };
   }
 
   if (!params.matricValid) {
     return {
       status: 'manual_review',
-      rationale: `Matriculation format could not be automatically matched for ${params.university.shortName}. Queued for authorized manual review.`,
+      rationale: `Matriculation format could not be matched automatically for ${params.university.shortName}. Your submission is saved for authorized administrator review.`,
     };
   }
 
   if (params.university.verificationMode === 'authorized_api') {
     return {
       status: 'source_unavailable',
-      rationale: 'Format matched, but no live authorized university record API is connected yet. Queued pending official source availability or manual review.',
+      rationale: 'Format, faculty, department, and duplicate checks passed, but no live authorized university record API is connected yet. Queued for official source sync or administrator approval.',
     };
   }
 
@@ -917,21 +928,21 @@ export function determineInitialVerificationStatus(params: {
       status: 'pending',
       rationale:
         params.formatStatus === 'matched_historical_rule'
-          ? `Historical matriculation format recognized — identity verification required. Institutional domain (${params.university.domain}) matches as supporting evidence.`
-          : `Format validated and institutional domain (${params.university.domain}) matches as supporting evidence. Awaiting official verification or admin sign-off.`,
+          ? `Automatic checks passed (format, department, duplicate check) and institutional email (@${params.university.domain}) matches as supporting evidence. Sent to administrator review for final identity approval.`
+          : `Automatic checks passed (format, department, duplicate check) and institutional email (@${params.university.domain}) matches as supporting evidence. Awaiting administrator confirmation.`,
     };
   }
 
   if (params.formatStatus === 'matched_historical_rule') {
     return {
       status: 'manual_review',
-      rationale: 'Historical matriculation format recognized — identity verification required. Queued safely for authorized review.',
+      rationale: 'Automatic format, department, and duplicate checks passed (historical rule recognized). Because no live official university record API is connected yet, your profile is queued for administrator approval — you will be notified as soon as it is reviewed.',
     };
   }
 
   return {
     status: 'manual_review',
-    rationale: 'Matriculation format is valid. Format validation does NOT confirm student identity — queued for authorized manual verification.',
+    rationale: 'Automatic format, faculty/department, admission-year, and duplicate checks passed. Because no official university student record API is connected yet, format validation alone cannot confirm enrollment — your request is in the administrator approval queue and you will receive a notification once reviewed.',
   };
 }
 

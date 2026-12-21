@@ -30,6 +30,7 @@ import type {
   ZeroCredentialClass,
 } from '../lib/types';
 import { MAX_PROVIDERS_PER_CATEGORY, PROVIDER_CATEGORIES } from '../lib/resourceRotation';
+import { CapacityScalabilityView } from './CapacityScalabilityView';
 
 interface RedactedCredentialSlot {
   envKey: string;
@@ -349,6 +350,7 @@ const STATUS_STYLE: Record<ProviderStatus, string> = {
 };
 
 export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerViewProps) {
+  const [activeTab, setActiveTab] = useState<'registry' | 'capacity'>('registry');
   const [data, setData] = useState<StatusPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [categoryFilter, setCategoryFilter] = useState<'all' | ProviderCategoryId>('all');
@@ -906,77 +908,106 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">
-            FACEPOI Global Infrastructure Manager
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {PROVIDER_CATEGORIES.length} core categories · 30 Phase 3 zero-credential domains · Capacity up to {maxPerCat} per category · Permanent ₦0 budget enforcement.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={testingFailover}
-            onClick={handleRunFailoverTest}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-xs font-semibold text-[#2563EB] dark:text-[#00C2FF] disabled:opacity-50"
-          >
-            {testingFailover ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FlaskConical className="w-3.5 h-3.5" />}
-            Run Failover Test
-          </button>
-          <button
-            type="button"
-            disabled={testingDb}
-            onClick={handleRunDbContinuityTest}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-semibold text-emerald-700 dark:text-emerald-300 disabled:opacity-50"
-          >
-            {testingDb ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Database className="w-3.5 h-3.5" />}
-            Run DB Continuity Test
-          </button>
-          <button
-            type="button"
-            disabled={probingAll}
-            onClick={handleProbeAllConfigured}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 text-xs font-semibold text-indigo-700 dark:text-indigo-300 disabled:opacity-50"
-          >
-            {probingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
-            Probe All Credentialed
-          </button>
-          <button
-            type="button"
-            onClick={handleRenew}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F1D33] text-xs font-semibold text-slate-700 dark:text-slate-200"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Check Renewals
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowBulk((v) => !v);
-              setShowAdd(false);
-            }}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F1D33] text-xs font-semibold text-slate-700 dark:text-slate-200"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            Bulk Import
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowAdd((v) => !v);
-              setShowBulk(false);
-            }}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-semibold"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Register Adapter
-          </button>
-        </div>
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveTab('registry')}
+          className={`h-9 px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            activeTab === 'registry'
+              ? 'bg-[#1877F2] text-white'
+              : 'bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+          }`}
+        >
+          Provider Registry &amp; Failover ({data?.summary.discoveredTotal ?? 927})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('capacity')}
+          className={`h-9 px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            activeTab === 'capacity'
+              ? 'bg-[#1877F2] text-white'
+              : 'bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+          }`}
+        >
+          Real Capacity, Shards &amp; Load Tests
+        </button>
       </div>
 
-      {data && (
+      {activeTab === 'capacity' ? (
+        <CapacityScalabilityView isAdmin={isAdmin} getAdminToken={getAdminToken} />
+      ) : (
+        <>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">
+                FACEPOI Global Infrastructure Manager
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {PROVIDER_CATEGORIES.length} core categories · 30 Phase 3 zero-credential domains · Capacity up to {maxPerCat} per category · Permanent ₦0 budget enforcement.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={testingFailover}
+                onClick={handleRunFailoverTest}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-xs font-semibold text-[#2563EB] dark:text-[#00C2FF] disabled:opacity-50"
+              >
+                {testingFailover ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FlaskConical className="w-3.5 h-3.5" />}
+                Run Failover Test
+              </button>
+              <button
+                type="button"
+                disabled={testingDb}
+                onClick={handleRunDbContinuityTest}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-semibold text-emerald-700 dark:text-emerald-300 disabled:opacity-50"
+              >
+                {testingDb ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Database className="w-3.5 h-3.5" />}
+                Run DB Continuity Test
+              </button>
+              <button
+                type="button"
+                disabled={probingAll}
+                onClick={handleProbeAllConfigured}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 text-xs font-semibold text-indigo-700 dark:text-indigo-300 disabled:opacity-50"
+              >
+                {probingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                Probe All Credentialed
+              </button>
+              <button
+                type="button"
+                onClick={handleRenew}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F1D33] text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Check Renewals
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowBulk((v) => !v);
+                  setShowAdd(false);
+                }}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F1D33] text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Bulk Import
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAdd((v) => !v);
+                  setShowBulk(false);
+                }}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-[#2563EB] text-white text-xs font-semibold"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Register Adapter
+              </button>
+            </div>
+          </div>
+
+          {data && (
         <div className="space-y-3">
           {/* Four Separate Honest Lifecycle Counts + Operational Status Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -2291,6 +2322,8 @@ export function ResourceManagerView({ isAdmin, getAdminToken }: ResourceManagerV
               ))}
           </div>
         </section>
+      )}
+        </>
       )}
     </div>
   );
