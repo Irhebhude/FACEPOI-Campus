@@ -82,7 +82,11 @@ interface MessagesViewProps {
     }
   ) => Promise<void>;
   onEditMessage: (threadId: string, messageId: string, nextBody: string) => Promise<void>;
-  onDeleteMessage: (threadId: string, messageId: string, scope: 'me' | 'everyone') => Promise<void>;
+  onDeleteMessage: (
+    threadId: string,
+    messageId: string,
+    scope: 'me' | 'everyone'
+  ) => Promise<{ ok: boolean; error?: string }>;
   onReactMessage: (threadId: string, messageId: string, emoji: string) => Promise<void>;
   onPinMessage: (threadId: string, messageId: string) => Promise<void>;
   onUpdateThreadMeta: (
@@ -92,6 +96,9 @@ interface MessagesViewProps {
   onReportThread?: (thread: ChatThread, reason: string) => Promise<void>;
   mutedThreadIds?: string[];
   onToggleMuteThread?: (threadId: string) => void;
+  hasOlderMessages?: boolean;
+  loadingOlderMessages?: boolean;
+  onLoadOlderMessages?: (threadId: string) => void;
 }
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '🔥', '🙏'];
@@ -120,6 +127,9 @@ export function MessagesView({
   onReportThread,
   mutedThreadIds = [],
   onToggleMuteThread,
+  hasOlderMessages = false,
+  loadingOlderMessages = false,
+  onLoadOlderMessages,
 }: MessagesViewProps) {
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [studentSearch, setStudentSearch] = useState('');
@@ -166,6 +176,8 @@ export function MessagesView({
     messageBodySnippet: string;
   } | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [lastDeleteScope, setLastDeleteScope] = useState<'me' | 'everyone' | null>(null);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [reportingOpen, setReportingOpen] = useState(false);
   const [reportReason, setReportReason] = useState('');
@@ -260,7 +272,9 @@ export function MessagesView({
 
   const threadMessages = (activeThread?.messages || []).filter((m) => {
     if (m.deletedFor?.includes(authUid)) return false;
+    if (activeThread?.deletedMessageIds?.includes(m.id)) return false;
     if (!inChatSearch.trim()) return true;
+    if (m.deletedForEveryone) return false;
     return m.body.toLowerCase().includes(inChatSearch.trim().toLowerCase());
   });
 
@@ -912,6 +926,18 @@ export function MessagesView({
 
             {/* Message History */}
             <div className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-3">
+              {hasOlderMessages && onLoadOlderMessages && activeThread && (
+                <div className="flex justify-center pb-1">
+                  <button
+                    type="button"
+                    disabled={loadingOlderMessages}
+                    onClick={() => onLoadOlderMessages(activeThread.id)}
+                    className="h-8 px-3.5 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 transition-colors disabled:opacity-60"
+                  >
+                    {loadingOlderMessages ? 'Loading earlier messages…' : 'Load earlier messages'}
+                  </button>
+                </div>
+              )}
               {threadMessages.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 py-16">
                   <MessageSquare className="w-8 h-8 mb-2 opacity-40" />
@@ -1124,15 +1150,17 @@ export function MessagesView({
                             )}
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                setDeleteError(null);
+                                setLastDeleteScope(null);
                                 setDeleteConfirmMsg({
                                   threadId: activeThread.id,
                                   messageId: m.id,
                                   canDelEveryone,
                                   isMine: mine,
                                   messageBodySnippet: m.body.slice(0, 80),
-                                })
-                              }
+                                });
+                              }}
                               title={canDelEveryone ? 'Delete message (everyone or me)' : 'Delete for me'}
                               aria-label={canDelEveryone ? 'Delete message' : 'Delete for me'}
                               className="w-7 h-7 rounded-full hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center justify-center text-slate-500 hover:text-red-600 transition-colors"
@@ -1556,20 +1584,37 @@ export function MessagesView({
       {deleteConfirmMsg && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/65 flex items-center justify-center p-4 backdrop-blur-xs"
-          onClick={() => !isDeleting && setDeleteConfirmMsg(null)}
+          onClick={() => {
+            if (!isDeleting) {
+              setDeleteConfirmMsg(null);
+              setDeleteError(null);
+              setLastDeleteScope(null);
+            }
+          }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-message-dialog-title"
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-sm bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150"
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
                 <Trash2 className="w-4 h-4 shrink-0" />
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Delete Message?</h3>
+                <h3 id="delete-message-dialog-title" className="text-sm font-bold text-slate-900 dark:text-white">
+                  Delete Message?
+                </h3>
               </div>
               <button
                 type="button"
-                onClick={() => !isDeleting && setDeleteConfirmMsg(null)}
+                onClick={() => {
+                  if (!isDeleting) {
+                    setDeleteConfirmMsg(null);
+                    setDeleteError(null);
+                    setLastDeleteScope(null);
+                  }
+                }}
                 aria-label="Close delete dialog"
                 className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
               >
@@ -1579,14 +1624,53 @@ export function MessagesView({
 
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               {deleteConfirmMsg.canDelEveryone
-                ? 'Choose whether to permanently remove this message for everyone in the conversation, or delete it only from your own device.'
-                : 'This message will be permanently removed from your chat history. Other participants will still be able to see it.'}
+                ? 'Delete for Everyone removes this message, its attachments, reactions, and notification previews for all participants anytime. Delete for Me permanently removes it from your view only.'
+                : deleteConfirmMsg.isMine
+                  ? 'Delete for Me permanently removes this message from your view only.'
+                  : 'This message will be permanently removed from your view. Other participants will keep their copy.'}
             </p>
 
             {deleteConfirmMsg.messageBodySnippet && (
               <p className="text-xs text-slate-500 italic p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800/80 truncate">
                 &ldquo;{deleteConfirmMsg.messageBodySnippet}&rdquo;
               </p>
+            )}
+
+            {deleteError && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 space-y-2"
+              >
+                <p className="font-medium leading-snug">{deleteError}</p>
+                {lastDeleteScope && (
+                  <button
+                    type="button"
+                    disabled={isDeleting}
+                    onClick={async () => {
+                      setIsDeleting(true);
+                      setDeleteError(null);
+                      try {
+                        const result = await onDeleteMessage(
+                          deleteConfirmMsg.threadId,
+                          deleteConfirmMsg.messageId,
+                          lastDeleteScope
+                        );
+                        if (result.ok) {
+                          setDeleteConfirmMsg(null);
+                          setLastDeleteScope(null);
+                        } else {
+                          setDeleteError(result.error || 'Could not delete message. Please retry.');
+                        }
+                      } finally {
+                        setIsDeleting(false);
+                      }
+                    }}
+                    className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold text-[11px] transition-colors disabled:opacity-50"
+                  >
+                    {isDeleting ? 'Retrying...' : 'Retry'}
+                  </button>
+                )}
+              </div>
             )}
 
             <div className="space-y-2 pt-1">
@@ -1596,9 +1680,20 @@ export function MessagesView({
                   disabled={isDeleting}
                   onClick={async () => {
                     setIsDeleting(true);
+                    setDeleteError(null);
+                    setLastDeleteScope('everyone');
                     try {
-                      await onDeleteMessage(deleteConfirmMsg.threadId, deleteConfirmMsg.messageId, 'everyone');
-                      setDeleteConfirmMsg(null);
+                      const result = await onDeleteMessage(
+                        deleteConfirmMsg.threadId,
+                        deleteConfirmMsg.messageId,
+                        'everyone'
+                      );
+                      if (result.ok) {
+                        setDeleteConfirmMsg(null);
+                        setLastDeleteScope(null);
+                      } else {
+                        setDeleteError(result.error || 'Could not delete message for everyone.');
+                      }
                     } finally {
                       setIsDeleting(false);
                     }
@@ -1606,7 +1701,7 @@ export function MessagesView({
                   className="w-full py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-50 shadow-sm"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete for Everyone</span>
+                  <span>{isDeleting && lastDeleteScope === 'everyone' ? 'Deleting...' : 'Delete for Everyone'}</span>
                 </button>
               )}
 
@@ -1615,9 +1710,20 @@ export function MessagesView({
                 disabled={isDeleting}
                 onClick={async () => {
                   setIsDeleting(true);
+                  setDeleteError(null);
+                  setLastDeleteScope('me');
                   try {
-                    await onDeleteMessage(deleteConfirmMsg.threadId, deleteConfirmMsg.messageId, 'me');
-                    setDeleteConfirmMsg(null);
+                    const result = await onDeleteMessage(
+                      deleteConfirmMsg.threadId,
+                      deleteConfirmMsg.messageId,
+                      'me'
+                    );
+                    if (result.ok) {
+                      setDeleteConfirmMsg(null);
+                      setLastDeleteScope(null);
+                    } else {
+                      setDeleteError(result.error || 'Could not delete message for you.');
+                    }
                   } finally {
                     setIsDeleting(false);
                   }
@@ -1628,13 +1734,17 @@ export function MessagesView({
                     : 'bg-red-600 hover:bg-red-700 text-white shadow-sm'
                 }`}
               >
-                <span>Delete for Me</span>
+                <span>{isDeleting && lastDeleteScope === 'me' ? 'Deleting...' : 'Delete for Me'}</span>
               </button>
 
               <button
                 type="button"
                 disabled={isDeleting}
-                onClick={() => setDeleteConfirmMsg(null)}
+                onClick={() => {
+                  setDeleteConfirmMsg(null);
+                  setDeleteError(null);
+                  setLastDeleteScope(null);
+                }}
                 className="w-full py-2 px-4 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-500 dark:text-slate-400 font-medium text-xs transition-colors"
               >
                 Cancel

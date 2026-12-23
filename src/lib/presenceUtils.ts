@@ -6,6 +6,7 @@ export interface PresencePrivacySettings {
   activeStatusEnabled: boolean;
   onlineVisibility: PresenceVisibilityScope;
   lastActiveVisibility: PresenceVisibilityScope;
+  blockedUserIds?: string[];
 }
 
 export interface ResolvedPresenceView {

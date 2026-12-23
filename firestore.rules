@@ -443,7 +443,7 @@ service cloud.firestore {
           'senderId', 'senderName', 'senderAvatar', 'body',
           'mediaDataUrl', 'mediaUrl', 'mediaType', 'fileName', 'mimeType', 'durationSec',
           'replyTo', 'forwardedFrom', 'isEdited', 'editedAt',
-          'deletedFor', 'deletedForEveryone', 'reactions', 'pinnedBy', 'deliveredTo', 'readBy',
+          'deletedFor', 'deletedForEveryone', 'deletedAt', 'deletedBy', 'reactions', 'pinnedBy', 'deliveredTo', 'readBy',
           'createdAt'
         ])
         && data.senderId is string && data.senderId.size() <= 128
@@ -462,6 +462,8 @@ service cloud.firestore {
         && (!('editedAt' in data) || data.editedAt is timestamp)
         && (!('deletedFor' in data) || (data.deletedFor is list && data.deletedFor.size() <= 100))
         && (!('deletedForEveryone' in data) || data.deletedForEveryone is bool)
+        && (!('deletedAt' in data) || data.deletedAt is timestamp)
+        && (!('deletedBy' in data) || (data.deletedBy is string && data.deletedBy.size() <= 128))
         && (!('reactions' in data) || data.reactions is map)
         && (!('pinnedBy' in data) || (data.pinnedBy is list && data.pinnedBy.size() <= 100))
         && (!('deliveredTo' in data) || (data.deliveredTo is list && data.deliveredTo.size() <= 100))
@@ -854,8 +856,8 @@ service cloud.firestore {
           && incoming().senderId == existing().senderId
           && incoming().createdAt == existing().createdAt
           && (
-            (isOwner(existing().senderId) && incoming().diff(existing()).affectedKeys().hasOnly(['body', 'isEdited', 'editedAt', 'deletedForEveryone', 'mediaDataUrl', 'mediaUrl', 'fileName', 'mimeType', 'durationSec'])) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['deletedFor', 'reactions', 'pinnedBy', 'deliveredTo', 'readBy'])
+            (isOwner(existing().senderId) && incoming().diff(existing()).affectedKeys().hasOnly(['body', 'isEdited', 'editedAt', 'deletedForEveryone', 'deletedAt', 'deletedBy', 'mediaDataUrl', 'mediaUrl', 'mediaType', 'fileName', 'mimeType', 'durationSec', 'replyTo', 'forwardedFrom', 'reactions', 'pinnedBy'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['deletedFor', 'reactions', 'pinnedBy', 'deliveredTo', 'readBy']))
           );
         allow delete: if isValidId(threadId) && isValidId(messageId) && isOwner(existing().senderId);
       }

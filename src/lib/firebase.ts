@@ -1,16 +1,138 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { initializeApp, getApps, getApp } from 'firebase/app';
+import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  setPersistence,
+  type Auth,
+} from 'firebase/auth';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  memoryLocalCache,
+  waitForPendingWrites,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { readSessionProxyOverride, resolveFirebaseAuthDomain } from './authUtils';
+import {
+  buildFirestoreTransportSettings,
+  hasValidFirebaseConfig,
+  isOfflineClientError,
+} from './firestoreConfig';
 
-const customAuthDomain = (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined)?.trim();
-const resolvedConfig = customAuthDomain
-  ? { ...firebaseConfig, authDomain: customAuthDomain }
-  : firebaseConfig;
+const REMEMBER_ME_STORAGE_KEY = 'facepoi-campus-remember-me';
 
-const app = initializeApp(resolvedConfig);
-export const db = getFirestore(app, resolvedConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+const { authDomain: resolvedAuthDomain, usingCustomOrProxyDomain: isProxyAuthActive } =
+  resolveFirebaseAuthDomain({
+    envAuthDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
+    proxyAuthEnabled: import.meta.env.VITE_FIREBASE_PROXY_AUTH as string | undefined,
+    sessionProxyOverride: readSessionProxyOverride(),
+    defaultAuthDomain: firebaseConfig.authDomain,
+    currentHostname: typeof window !== 'undefined' ? window.location.hostname : undefined,
+  });
+
+const resolvedConfig = {
+  ...firebaseConfig,
+  authDomain: resolvedAuthDomain,
+};
+
+export const oAuthClientId =
+  (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
+export { resolvedAuthDomain, isProxyAuthActive };
+
+const app = getApps().length > 0 ? getApp() : initializeApp(resolvedConfig);
+
+function createResilientFirestore(): Firestore {
+  const databaseId = resolvedConfig.firestoreDatabaseId;
+  if (typeof window === 'undefined') {
+    return getFirestore(app, databaseId);
+  }
+  const transportSettings = buildFirestoreTransportSettings();
+  try {
+    // Use memoryLocalCache so embedded preview iframes and multi-tab sessions never deadlock
+    // waiting on an IndexedDB primary-tab lease; persistent public cache is managed via localStorage/IDB.
+    return initializeFirestore(
+      app,
+      {
+        ...transportSettings,
+        localCache: memoryLocalCache(),
+      },
+      databaseId
+    );
+  } catch {
+    // Already initialized (module re-evaluation)
+    return getFirestore(app, databaseId);
+  }
+}
+
+export const db = createResilientFirestore();
+
+export async function waitForFirestoreWrites(): Promise<void> {
+  try {
+    await waitForPendingWrites(db);
+  } catch {
+    // ignore if offline or unsupported
+  }
+}
+
+export function readRememberMePreference(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = window.localStorage.getItem(REMEMBER_ME_STORAGE_KEY);
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export async function applyAuthPersistence(rememberMe: boolean): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(REMEMBER_ME_STORAGE_KEY, rememberMe ? 'true' : 'false');
+  } catch {
+    // ignore storage errors
+  }
+  const target = rememberMe ? indexedDBLocalPersistence : browserSessionPersistence;
+  try {
+    await setPersistence(auth, target);
+  } catch {
+    if (rememberMe) {
+      try {
+        await setPersistence(auth, browserLocalPersistence);
+      } catch {
+        // leave existing persistence intact
+      }
+    }
+  }
+}
+
+function createResilientAuth(): Auth {
+  if (typeof window === 'undefined') {
+    return getAuth(app);
+  }
+  const rememberMe = readRememberMePreference();
+  const persistenceOrder = rememberMe
+    ? [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence]
+    : [browserSessionPersistence];
+  try {
+    return initializeAuth(app, {
+      persistence: persistenceOrder,
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    // Already initialized (e.g. module re-evaluated)
+    return getAuth(app);
+  }
+}
+
+export const auth = createResilientAuth();
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -67,14 +189,31 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<boolean> {
+  if (!hasValidFirebaseConfig(resolvedConfig)) {
+    console.error('Please check your Firebase configuration.');
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    if (!isOfflineClientError(error)) {
+      return false;
     }
-    return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return false;
+    }
+    // Retry once after a short backoff to ride out cold TLS / proxy warmup before reporting failure
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      return true;
+    } catch (retryError) {
+      if (isOfflineClientError(retryError)) {
+        console.error('Please check your Firebase configuration.');
+      }
+      return false;
+    }
   }
 }
 

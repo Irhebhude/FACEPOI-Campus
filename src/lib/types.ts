@@ -40,6 +40,7 @@ export type NavSection =
   | 'ai'
   | 'resources'
   | 'admin'
+  | 'monetisation'
   | 'privacy'
   | 'support';
 
@@ -433,6 +434,8 @@ export interface ChatMessage {
   editedAt?: string;
   deletedFor?: string[];
   deletedForEveryone?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
   reactions?: Record<string, string[]>;
   pinnedBy?: string[];
   deliveredTo?: string[];
@@ -455,6 +458,7 @@ export interface ChatThread {
   mutedBy?: string[];
   blockedBy?: string[];
   pinnedMessageIds?: string[];
+  deletedMessageIds?: string[];
   updatedAt: string;
   messages: ChatMessage[];
 }

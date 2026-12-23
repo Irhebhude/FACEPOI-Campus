@@ -9,11 +9,27 @@ import type {
   PostDraft,
 } from '../src/lib/types.ts';
 import {
-  canDeleteMessageForEveryone,
+  DELETED_MESSAGE_PLACEHOLDER,
+  isMessageDeletedForUser,
   isStoryActive,
+  redactDeletedMessage,
   toggleEmojiReaction,
   voteOnPoll,
 } from '../src/lib/socialUtils.ts';
+
+export type DeleteMessageResult =
+  | {
+      ok: true;
+      message: ChatMessage;
+      participantIds: string[];
+      mediaKeyToDelete?: string;
+      alreadyDeleted: boolean;
+    }
+  | {
+      ok: false;
+      code: 'not_found' | 'not_participant' | 'unauthorized' | 'expired';
+      error: string;
+    };
 
 export interface StoredAiConversation {
   id: string;
@@ -39,7 +55,16 @@ interface SocialStoreData {
   drafts: Record<string, PostDraft>;
   threads: Record<string, Omit<ChatThread, 'messages'>>;
   messagesByThread: Record<string, ChatMessage[]>;
+  deletedMessagesByUser: Record<string, Record<string, string[]>>;
   aiConversations: Record<string, StoredAiConversation>;
+}
+
+function normalizeMediaKey(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('data:')) return '';
+  const withoutQuery = trimmed.split('?')[0];
+  return withoutQuery.replace(/^\/+api\/media\/+/, '').replace(/^\/+/, '');
 }
 
 export class ServerSocialStore {
@@ -51,6 +76,7 @@ export class ServerSocialStore {
     drafts: {},
     threads: {},
     messagesByThread: {},
+    deletedMessagesByUser: {},
     aiConversations: {},
   };
 
@@ -70,8 +96,21 @@ export class ServerSocialStore {
           drafts: raw.drafts || {},
           threads: raw.threads || {},
           messagesByThread: raw.messagesByThread || {},
+          deletedMessagesByUser: raw.deletedMessagesByUser || {},
           aiConversations: raw.aiConversations || {},
         };
+        const repair = this.repairOrphanedThreads();
+        if (repair.repairedThreadIds.length > 0) {
+          console.log(
+            `[SocialStore] Safely recovered ${repair.repairedThreadIds.length} orphaned thread(s) (${repair.repairedMessages} message(s)).`
+          );
+        }
+        if (repair.skippedThreadIds.length > 0) {
+          console.warn(
+            `[SocialStore] Skipped ${repair.skippedThreadIds.length} ambiguous orphaned thread(s) to avoid incorrect participant assignment:`,
+            repair.skippedThreadIds
+          );
+        }
       }
     } catch (err) {
       console.warn('Could not load social-store:', err);
@@ -269,41 +308,208 @@ export class ServerSocialStore {
   }
 
   // ==================== MESSAGING ====================
+  private getUserTombstones(uid: string, threadId: string): Set<string> {
+    const list = this.data.deletedMessagesByUser?.[uid]?.[threadId] || [];
+    return new Set(list);
+  }
+
+  private recordUserTombstone(uid: string, threadId: string, messageId: string): boolean {
+    if (!this.data.deletedMessagesByUser[uid]) {
+      this.data.deletedMessagesByUser[uid] = {};
+    }
+    const existing = new Set(this.data.deletedMessagesByUser[uid][threadId] || []);
+    if (existing.has(messageId)) return false;
+    existing.add(messageId);
+    this.data.deletedMessagesByUser[uid][threadId] = Array.from(existing);
+    return true;
+  }
+
+  private sanitizeThreadForUser(
+    t: Omit<ChatThread, 'messages'>,
+    rawMsgs: ChatMessage[],
+    uid: string
+  ): ChatThread {
+    const tombstones = this.getUserTombstones(uid, t.id);
+    const visibleMsgs: ChatMessage[] = [];
+    const deletedEverywhereIds = new Set<string>();
+
+    for (const m of rawMsgs) {
+      if (m.deletedForEveryone) deletedEverywhereIds.add(m.id);
+      if (isMessageDeletedForUser(m, uid, tombstones)) {
+        tombstones.add(m.id);
+        continue;
+      }
+      visibleMsgs.push(m.deletedForEveryone ? redactDeletedMessage(m) : m);
+    }
+
+    const pinnedMessageIds = (t.pinnedMessageIds || []).filter(
+      (pid) => !tombstones.has(pid) && !deletedEverywhereIds.has(pid)
+    );
+    const lastVisible = visibleMsgs[visibleMsgs.length - 1];
+    const lastMessage = lastVisible
+      ? lastVisible.deletedForEveryone
+        ? DELETED_MESSAGE_PLACEHOLDER
+        : lastVisible.body.slice(0, 140)
+      : rawMsgs.length > 0
+        ? 'No messages yet'
+        : t.lastMessage;
+    const lastMessageSenderId = lastVisible ? lastVisible.senderId : undefined;
+
+    const visibleUnreadCount = visibleMsgs.filter(
+      (m) => m.senderId !== uid && !m.deletedForEveryone && !(m.readBy || []).includes(uid)
+    ).length;
+    const unreadCounts: Record<string, number> = { ...(t.unreadCounts || {}) };
+    if (typeof unreadCounts[uid] === 'number') {
+      unreadCounts[uid] = Math.min(Math.max(0, unreadCounts[uid]), visibleUnreadCount);
+    } else if (visibleUnreadCount > 0) {
+      unreadCounts[uid] = visibleUnreadCount;
+    }
+
+    return {
+      ...t,
+      lastMessage,
+      lastMessageSenderId,
+      pinnedMessageIds,
+      unreadCounts,
+      deletedMessageIds: Array.from(tombstones),
+      messages: visibleMsgs,
+    };
+  }
+
+  public getThreadParticipants(threadId: string): string[] {
+    return this.data.threads[threadId]?.participantIds || [];
+  }
+
+  public getThreadForUser(threadId: string, uid: string): ChatThread | null {
+    const t = this.data.threads[threadId];
+    if (!t || !t.participantIds.includes(uid)) return null;
+    return this.sanitizeThreadForUser(t, this.data.messagesByThread[threadId] || [], uid);
+  }
+
   public listThreadsForUser(uid: string): ChatThread[] {
     return Object.values(this.data.threads)
       .filter((t) => t.participantIds.includes(uid))
-      .map((t) => {
-        const msgs = (this.data.messagesByThread[t.id] || [])
-          .filter((m) => !(m.deletedFor || []).includes(uid))
-          .map((m) => {
-            if (m.deletedForEveryone) {
-              return {
-                ...m,
-                body: 'This message was deleted',
-                mediaDataUrl: undefined,
-                mediaUrl: undefined,
-                fileName: undefined,
-                mimeType: undefined,
-                durationSec: undefined,
-              };
-            }
-            return m;
-          });
-        return {
-          ...t,
-          messages: msgs,
-        };
-      })
+      .map((t) => this.sanitizeThreadForUser(t, this.data.messagesByThread[t.id] || [], uid))
       .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
   }
 
-  public upsertThread(thread: Omit<ChatThread, 'messages'>): ChatThread {
-    this.data.threads[thread.id] = thread;
+  /**
+   * Safely recovers orphaned conversation threads where messages exist in
+   * `messagesByThread` without a matching entry in `threads`, ONLY when
+   * participantIds can be unambiguously verified (never deletes accounts/messages
+   * and never guesses recipients for ambiguous threads).
+   */
+  public repairOrphanedThreads(): {
+    repairedThreadIds: string[];
+    skippedThreadIds: string[];
+    repairedMessages: number;
+  } {
+    const repairedThreadIds: string[] = [];
+    const skippedThreadIds: string[] = [];
+    let repairedMessages = 0;
+
+    for (const [threadId, msgs] of Object.entries(this.data.messagesByThread)) {
+      if (this.data.threads[threadId]) continue;
+      if (!Array.isArray(msgs) || msgs.length === 0) continue;
+
+      const uniqueSenders = Array.from(
+        new Set(
+          msgs
+            .map((m) => String(m?.senderId || '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      let recoveredParticipants: string[] | null = null;
+      if (threadId.startsWith('dm_')) {
+        if (uniqueSenders.length === 2) {
+          const expected = `dm_${[...uniqueSenders].sort().join('_')}`;
+          if (threadId === expected) {
+            recoveredParticipants = [...uniqueSenders].sort();
+          }
+        } else if (uniqueSenders.length === 1) {
+          const onlySender = uniqueSenders[0];
+          const prefix = `dm_${onlySender}_`;
+          const suffix = `_${onlySender}`;
+          if (threadId.startsWith(prefix)) {
+            const peer = threadId.slice(prefix.length).trim();
+            if (peer && `dm_${[onlySender, peer].sort().join('_')}` === threadId) {
+              recoveredParticipants = [onlySender, peer].sort();
+            }
+          } else if (threadId.endsWith(suffix)) {
+            const peer = threadId.slice(3, threadId.length - suffix.length).trim();
+            if (peer && `dm_${[onlySender, peer].sort().join('_')}` === threadId) {
+              recoveredParticipants = [onlySender, peer].sort();
+            }
+          }
+        }
+      }
+
+      if (!recoveredParticipants || recoveredParticipants.length < 2) {
+        skippedThreadIds.push(threadId);
+        continue;
+      }
+
+      const sortedMsgs = [...msgs].sort(
+        (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+      );
+      const lastMsg = sortedMsgs[sortedMsgs.length - 1];
+      const latestTs = lastMsg?.createdAt || new Date().toISOString();
+
+      this.data.threads[threadId] = {
+        id: threadId,
+        participantIds: recoveredParticipants,
+        title: 'Direct Conversation',
+        universityId: 'recovered',
+        isGroup: false,
+        lastMessage: lastMsg?.deletedForEveryone
+          ? DELETED_MESSAGE_PLACEHOLDER
+          : String(lastMsg?.body || '').slice(0, 140),
+        ...(lastMsg?.senderId ? { lastMessageSenderId: lastMsg.senderId } : {}),
+        updatedAt: latestTs,
+      };
+      repairedThreadIds.push(threadId);
+      repairedMessages += msgs.length;
+    }
+
+    if (repairedThreadIds.length > 0) {
+      this.save();
+    }
+
+    return { repairedThreadIds, skippedThreadIds, repairedMessages };
+  }
+
+  public upsertThread(thread: Omit<ChatThread, 'messages'>, viewerUid?: string): ChatThread {
+    const existing = this.data.threads[thread.id];
+    const existingMsgs = this.data.messagesByThread[thread.id] || [];
+    const mergedParticipants =
+      thread.participantIds && thread.participantIds.length > 0
+        ? Array.from(new Set([...(existing?.participantIds || []), ...thread.participantIds]))
+        : existing?.participantIds || [];
+
+    const merged: Omit<ChatThread, 'messages'> = {
+      ...(existing || {}),
+      ...thread,
+      participantIds: mergedParticipants,
+      pinnedMessageIds: thread.pinnedMessageIds ?? existing?.pinnedMessageIds,
+      archivedBy: thread.archivedBy ?? existing?.archivedBy,
+      mutedBy: thread.mutedBy ?? existing?.mutedBy,
+      blockedBy: thread.blockedBy ?? existing?.blockedBy,
+      unreadCounts: thread.unreadCounts ?? existing?.unreadCounts,
+      lastMessage:
+        existing && existingMsgs.length > 0 && (!thread.lastMessage || thread.lastMessage === 'Direct conversation started')
+          ? existing.lastMessage
+          : thread.lastMessage,
+    };
+
+    this.data.threads[thread.id] = merged;
     if (!this.data.messagesByThread[thread.id]) {
       this.data.messagesByThread[thread.id] = [];
     }
     this.save();
-    return { ...thread, messages: this.data.messagesByThread[thread.id] };
+    const rawMsgs = this.data.messagesByThread[thread.id];
+    const uid = viewerUid && merged.participantIds.includes(viewerUid) ? viewerUid : merged.participantIds[0];
+    return uid ? this.sanitizeThreadForUser(merged, rawMsgs, uid) : { ...merged, messages: [] };
   }
 
   public updateThreadMeta(
@@ -316,16 +522,27 @@ export class ServerSocialStore {
     const next = updater(t);
     this.data.threads[threadId] = next;
     this.save();
-    return { ...next, messages: this.data.messagesByThread[threadId] || [] };
+    return this.sanitizeThreadForUser(next, this.data.messagesByThread[threadId] || [], uid);
   }
 
   public sendMessage(threadId: string, msg: ChatMessage): { thread: ChatThread; message: ChatMessage } | null {
     const t = this.data.threads[threadId];
     if (!t || !t.participantIds.includes(msg.senderId)) return null;
     const existingMsgs = this.data.messagesByThread[threadId] || [];
+    const existingSame = existingMsgs.find((m) => m.id === msg.id);
+    // Protect against out-of-order replay resurrecting a deleted message
+    if (existingSame?.deletedForEveryone) {
+      const redacted = redactDeletedMessage(existingSame);
+      return {
+        thread: this.sanitizeThreadForUser(t, existingMsgs, msg.senderId),
+        message: redacted,
+      };
+    }
+
     const dedup = existingMsgs.filter((m) => m.id !== msg.id);
     const enriched: ChatMessage = {
       ...msg,
+      deletedFor: Array.from(new Set([...(existingSame?.deletedFor || []), ...(msg.deletedFor || [])])),
       deliveredTo: Array.from(new Set([msg.senderId, ...(msg.deliveredTo || [])])),
       readBy: Array.from(new Set([msg.senderId, ...(msg.readBy || [])])),
     };
@@ -348,7 +565,7 @@ export class ServerSocialStore {
     this.data.threads[threadId] = updatedThread;
     this.save();
     return {
-      thread: { ...updatedThread, messages: nextMsgs },
+      thread: this.sanitizeThreadForUser(updatedThread, nextMsgs, msg.senderId),
       message: enriched,
     };
   }
@@ -359,6 +576,7 @@ export class ServerSocialStore {
     const msgs = this.data.messagesByThread[threadId] || [];
     const idx = msgs.findIndex((m) => m.id === messageId);
     if (idx === -1 || msgs[idx].senderId !== uid || msgs[idx].deletedForEveryone) return null;
+    if (isMessageDeletedForUser(msgs[idx], uid, this.getUserTombstones(uid, threadId))) return null;
     const updated: ChatMessage = {
       ...msgs[idx],
       body: nextBody,
@@ -375,19 +593,28 @@ export class ServerSocialStore {
   }
 
   public isAttachmentReferencedElsewhere(urlOrKey: string, excludeMsgId: string): boolean {
-    if (!urlOrKey) return false;
-    for (const [_tId, msgs] of Object.entries(this.data.messagesByThread)) {
+    const targetKey = normalizeMediaKey(urlOrKey);
+    if (!targetKey) return false;
+
+    for (const msgs of Object.values(this.data.messagesByThread)) {
       for (const m of msgs) {
         if (m.id === excludeMsgId || m.deletedForEveryone) continue;
-        if (m.mediaUrl === urlOrKey || m.mediaDataUrl === urlOrKey) return true;
-        if (m.mediaUrl && m.mediaUrl.endsWith(urlOrKey)) return true;
+        if (normalizeMediaKey(m.mediaUrl) === targetKey) return true;
+        if (normalizeMediaKey(m.mediaDataUrl) === targetKey) return true;
       }
     }
     for (const p of Object.values(this.data.posts)) {
-      if (p.mediaUrls?.includes(urlOrKey) || p.coverUrl === urlOrKey) return true;
+      if (normalizeMediaKey(p.mediaDataUrl) === targetKey) return true;
+      if (normalizeMediaKey(p.gifUrl) === targetKey) return true;
+      if (Array.isArray(p.mediaItems)) {
+        for (const item of p.mediaItems) {
+          if (normalizeMediaKey(item?.url) === targetKey) return true;
+        }
+      }
     }
     for (const s of Object.values(this.data.stories)) {
-      if (s.mediaUrl === urlOrKey) return true;
+      if (normalizeMediaKey(s.mediaUrl) === targetKey) return true;
+      if (normalizeMediaKey(s.mediaDataUrl) === targetKey) return true;
     }
     return false;
   }
@@ -397,39 +624,85 @@ export class ServerSocialStore {
     messageId: string,
     uid: string,
     scope: 'me' | 'everyone'
-  ): { message: ChatMessage; mediaKeyToDelete?: string } | null {
+  ): DeleteMessageResult {
     const t = this.data.threads[threadId];
-    if (!t || !t.participantIds.includes(uid)) return null;
+    if (!t) {
+      return { ok: false, code: 'not_found', error: 'Conversation thread not found.' };
+    }
+    if (!t.participantIds.includes(uid)) {
+      return { ok: false, code: 'not_participant', error: 'You are not a participant in this conversation.' };
+    }
     const msgs = this.data.messagesByThread[threadId] || [];
     const idx = msgs.findIndex((m) => m.id === messageId);
-    if (idx === -1) return null;
-    const target = msgs[idx];
-    if (scope === 'everyone') {
-      if (!canDeleteMessageForEveryone(target, uid)) return null;
-      const mediaKeyToDelete = target.mediaUrl || target.mediaDataUrl;
-      const updated: ChatMessage = {
-        ...target,
-        body: 'This message was deleted',
-        mediaDataUrl: undefined,
-        mediaUrl: undefined,
-        fileName: undefined,
-        mimeType: undefined,
-        durationSec: undefined,
-        deletedForEveryone: true,
-      };
-      msgs[idx] = updated;
-      if (msgs[msgs.length - 1]?.id === messageId) {
-        this.data.threads[threadId] = { ...t, lastMessage: 'This message was deleted' };
-      }
-      this.save();
-      return { message: updated, mediaKeyToDelete };
+    if (idx === -1) {
+      return { ok: false, code: 'not_found', error: 'Message not found.' };
     }
+    const target = msgs[idx];
+
+    if (scope === 'everyone') {
+      if (target.senderId !== uid) {
+        return {
+          ok: false,
+          code: 'unauthorized',
+          error: 'Only the original sender can delete this message for everyone.',
+        };
+      }
+      if (target.deletedForEveryone) {
+        const redacted = redactDeletedMessage(target);
+        return {
+          ok: true,
+          message: redacted,
+          participantIds: t.participantIds,
+          alreadyDeleted: true,
+        };
+      }
+
+      const rawMediaCandidate =
+        normalizeMediaKey(target.mediaUrl)
+          ? target.mediaUrl
+          : normalizeMediaKey(target.mediaDataUrl)
+            ? target.mediaDataUrl
+            : undefined;
+      const nowIso = new Date().toISOString();
+      const updated = redactDeletedMessage(target, nowIso, uid);
+      msgs[idx] = updated;
+      this.data.messagesByThread[threadId] = msgs;
+
+      const nextPins = (t.pinnedMessageIds || []).filter((pid) => pid !== messageId);
+      const isLast = msgs[msgs.length - 1]?.id === messageId;
+      this.data.threads[threadId] = {
+        ...t,
+        pinnedMessageIds: nextPins,
+        ...(isLast ? { lastMessage: DELETED_MESSAGE_PLACEHOLDER } : {}),
+      };
+      this.save();
+      return {
+        ok: true,
+        message: updated,
+        participantIds: t.participantIds,
+        mediaKeyToDelete: rawMediaCandidate,
+        alreadyDeleted: false,
+      };
+    }
+
     const delList = new Set(target.deletedFor || []);
+    const wasInDeletedFor = delList.has(uid);
     delList.add(uid);
+    const addedTombstone = this.recordUserTombstone(uid, threadId, messageId);
+    const alreadyDeleted = wasInDeletedFor && !addedTombstone;
+
     const updated: ChatMessage = { ...target, deletedFor: Array.from(delList) };
     msgs[idx] = updated;
-    this.save();
-    return { message: updated };
+    this.data.messagesByThread[threadId] = msgs;
+    if (!alreadyDeleted) {
+      this.save();
+    }
+    return {
+      ok: true,
+      message: updated,
+      participantIds: t.participantIds,
+      alreadyDeleted,
+    };
   }
 
   public reactToMessage(threadId: string, messageId: string, uid: string, emoji: string): ChatMessage | null {
@@ -437,7 +710,8 @@ export class ServerSocialStore {
     if (!t || !t.participantIds.includes(uid)) return null;
     const msgs = this.data.messagesByThread[threadId] || [];
     const idx = msgs.findIndex((m) => m.id === messageId);
-    if (idx === -1) return null;
+    if (idx === -1 || msgs[idx].deletedForEveryone) return null;
+    if (isMessageDeletedForUser(msgs[idx], uid, this.getUserTombstones(uid, threadId))) return null;
     const updated: ChatMessage = {
       ...msgs[idx],
       reactions: toggleEmojiReaction(msgs[idx].reactions, emoji, uid),
@@ -455,7 +729,8 @@ export class ServerSocialStore {
     if (!t || !t.participantIds.includes(uid)) return null;
     const msgs = this.data.messagesByThread[threadId] || [];
     const idx = msgs.findIndex((m) => m.id === messageId);
-    if (idx === -1) return null;
+    if (idx === -1 || msgs[idx].deletedForEveryone) return null;
+    if (isMessageDeletedForUser(msgs[idx], uid, this.getUserTombstones(uid, threadId))) return null;
     const currentPins = new Set(t.pinnedMessageIds || []);
     const msgPins = new Set(msgs[idx].pinnedBy || []);
     if (currentPins.has(messageId)) {
@@ -470,7 +745,7 @@ export class ServerSocialStore {
     this.data.threads[threadId] = nextThread;
     this.save();
     return {
-      thread: { ...nextThread, messages: msgs },
+      thread: this.sanitizeThreadForUser(nextThread, msgs, uid),
       message: msgs[idx],
     };
   }
@@ -479,8 +754,10 @@ export class ServerSocialStore {
     const t = this.data.threads[threadId];
     if (!t || !t.participantIds.includes(uid)) return null;
     const msgs = this.data.messagesByThread[threadId] || [];
+    const tombstones = this.getUserTombstones(uid, threadId);
     let modified = false;
     const updatedMsgs = msgs.map((m) => {
+      if (isMessageDeletedForUser(m, uid, tombstones)) return m;
       const readSet = new Set(m.readBy || []);
       const delSet = new Set(m.deliveredTo || []);
       if (!readSet.has(uid) || !delSet.has(uid)) {
@@ -496,7 +773,7 @@ export class ServerSocialStore {
     const nextThread = { ...t, unreadCounts };
     this.data.threads[threadId] = nextThread;
     this.save();
-    return { ...nextThread, messages: updatedMsgs };
+    return this.sanitizeThreadForUser(nextThread, updatedMsgs, uid);
   }
 
   // ==================== AI CONVERSATIONS ====================

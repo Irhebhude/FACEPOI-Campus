@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BadgeCheck,
   BarChart2,
@@ -10,6 +10,7 @@ import {
   Flag,
   Globe,
   Image as ImageIcon,
+  Loader2,
   Lock,
   MapPin,
   MessageCircle,
@@ -47,6 +48,7 @@ import {
 } from './StoriesView';
 import { PresenceAvatar } from './PresenceAvatar';
 import { PRESENCE_DOT_COLORS, type ResolvedPresenceView } from '../lib/presenceUtils';
+import { FeedSkeleton } from './ViewSkeletons';
 
 interface FeedViewProps {
   activeUniversity: UniversityRecord;
@@ -81,6 +83,11 @@ interface FeedViewProps {
   onToggleFollowAuthor?: (authorId: string, authorName: string) => Promise<void>;
   onSharePost?: (post: CampusPost) => void;
   presenceMap?: Record<string, ResolvedPresenceView>;
+  feedLoading?: boolean;
+  isRefreshing?: boolean;
+  hasMorePosts?: boolean;
+  loadingMorePosts?: boolean;
+  onLoadMorePosts?: () => void;
 }
 
 type ReactionKey = 'like' | 'love' | 'insightful' | 'celebrate';
@@ -141,6 +148,11 @@ export function FeedView({
   onToggleFollowAuthor,
   onSharePost,
   presenceMap = {},
+  feedLoading = false,
+  isRefreshing = false,
+  hasMorePosts = false,
+  loadingMorePosts = false,
+  onLoadMorePosts,
 }: FeedViewProps) {
   const [categoryFilter, setCategoryFilter] = useState<'all' | CampusPost['category']>('all');
   const [hashtagFilter, setHashtagFilter] = useState<string | null>(null);
@@ -156,6 +168,23 @@ export function FeedView({
   const [reactionPickerPostId, setReactionPickerPostId] = useState<string | null>(null);
   const [localReactions, setLocalReactions] = useState<Record<string, ReactionKey>>({});
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!hasMorePosts || loadingMorePosts || !onLoadMorePosts) return;
+    const node = loadMoreRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          onLoadMorePosts();
+        }
+      },
+      { rootMargin: '400px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMorePosts, loadingMorePosts, onLoadMorePosts]);
 
   const firstName = (profile?.fullName || '').trim().split(/\s+/)[0] || '';
   const profileAvatar = profile?.avatarUrl || profile?.avatarDataUrl;
@@ -308,6 +337,7 @@ export function FeedView({
                 <img
                   src={profileAvatar || MEDIA_ASSETS.heroCampus}
                   alt={activeUniversity.shortName}
+                  decoding="async"
                   className="w-full h-full object-cover opacity-75 group-hover:scale-105 transition-transform duration-300"
                 />
               )}
@@ -348,12 +378,15 @@ export function FeedView({
                     src={mediaSrc}
                     muted
                     playsInline
+                    preload="metadata"
                     className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                   />
                 ) : mediaSrc && !lowBandwidth ? (
                   <img
                     src={mediaSrc}
                     alt={story.authorName}
+                    loading="lazy"
+                    decoding="async"
                     className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                   />
                 ) : (
@@ -472,8 +505,19 @@ export function FeedView({
         </div>
       </div>
 
-      {/* Live Posts Feed or Honest Empty State */}
-      {filteredPosts.length === 0 ? (
+      {isRefreshing && filteredPosts.length > 0 && (
+        <div className="flex items-center justify-center py-0.5">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#1877F2] dark:text-blue-400">
+            <Loader2 className="w-3 h-3 animate-spin" />
+            <span>Updating feed…</span>
+          </span>
+        </div>
+      )}
+
+      {/* Live Posts Feed, Skeleton Loading, or Honest Empty State */}
+      {feedLoading && filteredPosts.length === 0 ? (
+        <FeedSkeleton count={3} />
+      ) : filteredPosts.length === 0 ? (
         <div className="fb-card rounded-2xl p-8 sm:p-10 text-center space-y-3">
           <div className="w-12 h-12 rounded-2xl bg-[#1877F2]/10 text-[#1877F2] mx-auto flex items-center justify-center">
             <Sparkles className="w-6 h-6" />
@@ -747,6 +791,8 @@ export function FeedView({
                     <img
                       src={post.gifUrl}
                       alt="GIF attachment"
+                      loading="lazy"
+                      decoding="async"
                       className="max-h-[420px] object-contain"
                     />
                   </div>
@@ -768,6 +814,7 @@ export function FeedView({
                             src={m.url}
                             controls
                             playsInline
+                            preload="metadata"
                             className="w-full max-h-[460px] object-cover bg-black"
                           />
                         ) : (
@@ -999,6 +1046,19 @@ export function FeedView({
               </article>
             );
           })}
+          {hasMorePosts && onLoadMorePosts && (
+            <div ref={loadMoreRef} className="py-3 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMorePosts}
+                onClick={onLoadMorePosts}
+                className="h-9 px-5 rounded-xl bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-700 hover:border-[#1877F2] text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-2 transition-colors disabled:opacity-60"
+              >
+                {loadingMorePosts && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1877F2]" />}
+                <span>{loadingMorePosts ? 'Loading more posts…' : 'Load more posts'}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

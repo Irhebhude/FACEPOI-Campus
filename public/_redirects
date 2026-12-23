@@ -1,0 +1,2 @@
+# Cloudflare Pages SPA fallback (does not override static assets or Functions under /__/auth/* and /__/firebase/*)
+/* /index.html 200

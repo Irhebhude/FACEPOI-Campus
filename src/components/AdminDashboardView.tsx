@@ -13,6 +13,7 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
+import FounderMonetisationAdmin from './FounderMonetisationAdmin';
 import type {
   AdminAuditLogRecord,
   DepartmentRuleRecord,
@@ -156,7 +157,7 @@ export function AdminDashboardView({
     };
   } | null>(null);
   const [providerData, setProviderData] = useState<ProviderStatusApi | null>(null);
-  const [adminTab, setAdminTab] = useState<'operations' | 'capacity' | 'resilience'>('operations');
+  const [adminTab, setAdminTab] = useState<'operations' | 'capacity' | 'resilience' | 'monetisation'>('operations');
   const [failoverTestNote, setFailoverTestNote] = useState<string>('');
   const [dbTestNote, setDbTestNote] = useState<string>('');
 
@@ -377,12 +378,25 @@ export function AdminDashboardView({
         >
           Self-Healing &amp; HA (100K)
         </button>
+        <button
+          type="button"
+          onClick={() => setAdminTab('monetisation')}
+          className={`h-9 px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            adminTab === 'monetisation'
+              ? 'bg-[#1877F2] text-white'
+              : 'bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+          }`}
+        >
+          Monetisation (20 Channels)
+        </button>
       </div>
 
       {adminTab === 'capacity' ? (
         <CapacityScalabilityView isAdmin={isAdmin} getAdminToken={getAdminToken} />
       ) : adminTab === 'resilience' ? (
         <ResilienceSelfHealingPanel isAdmin={isAdmin} getAdminToken={getAdminToken} />
+      ) : adminTab === 'monetisation' ? (
+        <FounderMonetisationAdmin getAdminToken={getAdminToken} universities={universities} />
       ) : (
         <>
           {(failoverTestNote || dbTestNote) && (

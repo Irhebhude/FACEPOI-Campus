@@ -219,7 +219,10 @@
         "isEdited": { "type": "boolean" },
         "deletedForEveryone": { "type": "boolean" },
         "deletedFor": { "type": "array" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "deletedBy": { "type": "string" },
         "reactions": { "type": "object" },
+        "pinnedBy": { "type": "array" },
         "readBy": { "type": "array" },
         "deliveredTo": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" }

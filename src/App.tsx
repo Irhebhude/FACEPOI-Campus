@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  EmailAuthProvider,
+  GoogleAuthProvider,
   createUserWithEmailAndPassword,
+  getRedirectResult,
+  linkWithCredential,
   onAuthStateChanged,
   sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
@@ -16,6 +23,7 @@ import {
   arrayUnion,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getCountFromServer,
   getDoc,
@@ -27,14 +35,18 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import {
   BadgeCheck,
   Bell,
   BookOpen,
+  Briefcase,
   Calendar,
   Camera,
   Compass,
@@ -59,11 +71,39 @@ import {
 } from 'lucide-react';
 import {
   PRIMARY_ADMIN_EMAIL,
+  applyAuthPersistence,
   auth,
   db,
   googleProvider,
   isAuthorizedAdminEmail,
+  oAuthClientId,
+  testConnection,
+  waitForFirestoreWrites,
 } from './lib/firebase';
+import {
+  MISSING_PRODUCTION_ORIGIN_ERROR,
+  buildEmailActionHandlerUrl,
+  buildEmailVerifyContinueUrl,
+  buildInitialUserDocPayloads,
+  buildPasswordResetContinueUrl,
+  formatEmailAuthError,
+  formatSaveErrorMessage,
+  parseFirebaseActionLinkParams,
+  resolveProductionAppOrigin,
+  type FirebaseActionLinkParams,
+} from './lib/persistenceHelpers';
+import {
+  dedupedFetchJson,
+  readPublicCache,
+  warmSafeStaticAssetCache,
+  writePublicCache,
+} from './lib/clientCache';
+import {
+  consumePendingDirectGoogleRedirect,
+  isDirectGoogleOAuthAvailable,
+  requestDirectGoogleIdTokenPopup,
+  startDirectGoogleOAuthRedirect,
+} from './lib/googleOAuthDirect';
 import { FounderBadge } from './components/FounderBadge';
 import {
   FOUNDER_OWNER_ROLE,
@@ -112,11 +152,21 @@ import {
 import { MEDIA_ASSETS } from './data/seedData';
 import { formatTimestampIso } from './lib/mediaUtils';
 import {
-  canDeleteMessageForEveryone,
+  DELETED_MESSAGE_PLACEHOLDER,
+  isMessageDeletedForUser,
   isStoryActive,
+  mergeThreadMessagesWithTombstones,
+  redactDeletedMessage,
   toggleEmojiReaction,
   voteOnPoll,
 } from './lib/socialUtils';
+import { apiFetch } from './lib/apiClient';
+import {
+  formatGoogleAuthError,
+  isRunningInIframe,
+  shouldAutoFallbackToRedirect,
+  type FormattedGoogleAuthError,
+} from './lib/authUtils';
 import {
   getOrCreateClientDeviceToken,
   isWithinQuietHours,
@@ -127,26 +177,71 @@ import {
 } from './lib/pushManager';
 import { FacepoiLogo } from './components/Logo';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { AuthVerifyModal } from './components/AuthVerifyModal';
 import { FeedView } from './components/FeedView';
-import { CreatePostView, type CreatePostSubmitPayload } from './components/CreatePostView';
-import { StoriesDashboardView, type CreateStoryPayload } from './components/StoriesView';
 import { RightRail } from './components/RightRail';
-import { AcademicHubView } from './components/AcademicHubView';
-import { MarketplaceView } from './components/MarketplaceView';
-import { EventsView } from './components/EventsView';
-import { MessagesView } from './components/MessagesView';
-import { FacepoiAiView } from './components/FacepoiAiView';
-import { ResourceManagerView } from './components/ResourceManagerView';
-import { AdminDashboardView } from './components/AdminDashboardView';
-import { PrivacyPolicyView } from './components/PrivacyPolicyView';
-import { SupportView } from './components/SupportView';
-import { SettingsView } from './components/SettingsView';
-import { NotificationCenterView } from './components/NotificationCenterView';
 import { NotificationToastContainer } from './components/NotificationToastContainer';
 import { SafeImage } from './components/SafeImage';
-import { ImageCropperModal } from './components/ImageCropperModal';
-import { ImageLightbox } from './components/ImageLightbox';
+import { MessagesSkeleton, TabViewSkeleton } from './components/ViewSkeletons';
+import type { CreatePostSubmitPayload } from './components/CreatePostView';
+import type { CreateStoryPayload } from './components/StoriesView';
+
+const loadAuthVerifyModal = () => import('./components/AuthVerifyModal').then((m) => ({ default: m.AuthVerifyModal }));
+const loadResetPasswordPage = () => import('./components/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage }));
+const loadCreatePostView = () => import('./components/CreatePostView').then((m) => ({ default: m.CreatePostView }));
+const loadStoriesDashboardView = () => import('./components/StoriesView').then((m) => ({ default: m.StoriesDashboardView }));
+const loadAcademicHubView = () => import('./components/AcademicHubView').then((m) => ({ default: m.AcademicHubView }));
+const loadMarketplaceView = () => import('./components/MarketplaceView').then((m) => ({ default: m.MarketplaceView }));
+const loadEventsView = () => import('./components/EventsView').then((m) => ({ default: m.EventsView }));
+const loadMessagesView = () => import('./components/MessagesView').then((m) => ({ default: m.MessagesView }));
+const loadFacepoiAiView = () => import('./components/FacepoiAiView').then((m) => ({ default: m.FacepoiAiView }));
+const loadResourceManagerView = () => import('./components/ResourceManagerView').then((m) => ({ default: m.ResourceManagerView }));
+const loadAdminDashboardView = () => import('./components/AdminDashboardView').then((m) => ({ default: m.AdminDashboardView }));
+const loadMonetisationHubView = () => import('./components/MonetisationHubView');
+const loadPrivacyPolicyView = () => import('./components/PrivacyPolicyView').then((m) => ({ default: m.PrivacyPolicyView }));
+const loadSupportView = () => import('./components/SupportView').then((m) => ({ default: m.SupportView }));
+const loadSettingsView = () => import('./components/SettingsView').then((m) => ({ default: m.SettingsView }));
+const loadNotificationCenterView = () => import('./components/NotificationCenterView').then((m) => ({ default: m.NotificationCenterView }));
+const loadImageCropperModal = () => import('./components/ImageCropperModal').then((m) => ({ default: m.ImageCropperModal }));
+const loadImageLightbox = () => import('./components/ImageLightbox').then((m) => ({ default: m.ImageLightbox }));
+
+const AuthVerifyModal = lazy(loadAuthVerifyModal);
+const ResetPasswordPage = lazy(loadResetPasswordPage);
+const CreatePostView = lazy(loadCreatePostView);
+const StoriesDashboardView = lazy(loadStoriesDashboardView);
+const AcademicHubView = lazy(loadAcademicHubView);
+const MarketplaceView = lazy(loadMarketplaceView);
+const EventsView = lazy(loadEventsView);
+const MessagesView = lazy(loadMessagesView);
+const FacepoiAiView = lazy(loadFacepoiAiView);
+const ResourceManagerView = lazy(loadResourceManagerView);
+const AdminDashboardView = lazy(loadAdminDashboardView);
+const MonetisationHubView = lazy(loadMonetisationHubView);
+const PrivacyPolicyView = lazy(loadPrivacyPolicyView);
+const SupportView = lazy(loadSupportView);
+const SettingsView = lazy(loadSettingsView);
+const NotificationCenterView = lazy(loadNotificationCenterView);
+const ImageCropperModal = lazy(loadImageCropperModal);
+const ImageLightbox = lazy(loadImageLightbox);
+
+function preloadNavSection(section: NavSection): void {
+  switch (section) {
+    case 'create': void loadCreatePostView(); break;
+    case 'stories': void loadStoriesDashboardView(); break;
+    case 'academics': void loadAcademicHubView(); break;
+    case 'marketplace': void loadMarketplaceView(); break;
+    case 'events': void loadEventsView(); break;
+    case 'messages': void loadMessagesView(); break;
+    case 'ai': void loadFacepoiAiView(); break;
+    case 'resources': void loadResourceManagerView(); break;
+    case 'admin': void loadAdminDashboardView(); break;
+    case 'monetisation': void loadMonetisationHubView(); break;
+    case 'settings': void loadSettingsView(); break;
+    case 'notifications': void loadNotificationCenterView(); break;
+    case 'privacy': void loadPrivacyPolicyView(); break;
+    case 'support': void loadSupportView(); break;
+    default: break;
+  }
+}
 
 function getNavFromPathname(): NavSection {
   if (typeof window === 'undefined') return 'home';
@@ -176,6 +271,30 @@ export default function App() {
   const [activeUniversityId, setActiveUniversityId] = useState<string>('aau-ekpoma');
   const [feedScope, setFeedScope] = useState<'campus' | 'global'>('campus');
   const [verifyModalOpen, setVerifyModalOpen] = useState(false);
+  const [authModalPreset, setAuthModalPreset] = useState<{
+    tab?: 'google' | 'email';
+    emailMode?: 'signup' | 'signin' | 'forgot';
+    email?: string;
+  }>({});
+  const [authAction, setAuthAction] = useState<FirebaseActionLinkParams | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const parsed = parseFirebaseActionLinkParams(
+      window.location.pathname,
+      window.location.search,
+      window.location.hash
+    );
+    return parsed.isActionRoute || parsed.mode !== null ? parsed : null;
+  });
+  const [feedLoading, setFeedLoading] = useState(true);
+  const [feedRefreshing, setFeedRefreshing] = useState(false);
+  const [hasMorePosts, setHasMorePosts] = useState(false);
+  const [loadingMorePosts, setLoadingMorePosts] = useState(false);
+  const lastPostDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasOlderMessagesByThread, setHasOlderMessagesByThread] = useState<Record<string, boolean>>({});
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const oldestMsgDocByThreadRef = useRef<Record<string, QueryDocumentSnapshot<DocumentData> | null>>({});
+  const scrollPositionsRef = useRef<Record<string, number>>({});
+  const [secondaryReady, setSecondaryReady] = useState(false);
 
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<StudentProfile | null>(null);
@@ -251,13 +370,120 @@ export default function App() {
   const [profileCropMode, setProfileCropMode] = useState<'avatar' | 'cover' | null>(null);
   const [profileLightbox, setProfileLightbox] = useState<{ src: string; alt: string } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const deletedMsgTombstonesRef = useRef<Record<string, Set<string>>>({});
+  const redirectCheckedRef = useRef(false);
+  const [googleAuthExternalError, setGoogleAuthExternalError] = useState<FormattedGoogleAuthError | null>(null);
   const prefsRef = useRef<NotificationPreferences | undefined>(undefined);
   useEffect(() => {
     prefsRef.current = notificationPreferences;
   }, [notificationPreferences]);
 
+  const getTombstoneStorageKey = (uid: string) => `facepoi_deleted_msgs_${uid}`;
+
+  const hydrateTombstonesForUser = useCallback((uid: string) => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(getTombstoneStorageKey(uid));
+      if (!raw) {
+        deletedMsgTombstonesRef.current = {};
+        return;
+      }
+      const parsed = JSON.parse(raw) as Record<string, string[]>;
+      const next: Record<string, Set<string>> = {};
+      for (const [tid, ids] of Object.entries(parsed || {})) {
+        if (Array.isArray(ids)) next[tid] = new Set(ids.filter(Boolean));
+      }
+      deletedMsgTombstonesRef.current = next;
+    } catch {
+      deletedMsgTombstonesRef.current = {};
+    }
+  }, []);
+
+  const persistTombstones = useCallback((uid: string) => {
+    if (typeof window === 'undefined') return;
+    try {
+      const serialized: Record<string, string[]> = {};
+      for (const [tid, set] of Object.entries(deletedMsgTombstonesRef.current)) {
+        if (set.size > 0) serialized[tid] = Array.from(set);
+      }
+      window.localStorage.setItem(getTombstoneStorageKey(uid), JSON.stringify(serialized));
+    } catch {
+      // localStorage quota or private browsing
+    }
+  }, []);
+
+  const recordDeletedTombstones = useCallback(
+    (uid: string, threadId: string, messageIds: string[]) => {
+      if (!messageIds.length) return;
+      if (!deletedMsgTombstonesRef.current[threadId]) {
+        deletedMsgTombstonesRef.current[threadId] = new Set();
+      }
+      let changed = false;
+      for (const mid of messageIds) {
+        if (mid && !deletedMsgTombstonesRef.current[threadId].has(mid)) {
+          deletedMsgTombstonesRef.current[threadId].add(mid);
+          changed = true;
+        }
+      }
+      if (changed) persistTombstones(uid);
+    },
+    [persistTombstones]
+  );
+
+  const applyThreadTombstones = useCallback(
+    (thread: ChatThread, uid: string, existingMsgs: ChatMessage[] = []): ChatThread => {
+      if (Array.isArray(thread.deletedMessageIds) && thread.deletedMessageIds.length > 0) {
+        recordDeletedTombstones(uid, thread.id, thread.deletedMessageIds);
+      }
+      const tombstones = deletedMsgTombstonesRef.current[thread.id];
+      const mergedMsgs = mergeThreadMessagesWithTombstones(
+        existingMsgs,
+        thread.messages || [],
+        uid,
+        tombstones
+      );
+      const pinnedMessageIds = (thread.pinnedMessageIds || []).filter((pid) => {
+        if (tombstones?.has(pid)) return false;
+        const found = mergedMsgs.find((m) => m.id === pid);
+        return !found?.deletedForEveryone;
+      });
+      const lastVisible = mergedMsgs[mergedMsgs.length - 1];
+      const lastMessage = lastVisible
+        ? lastVisible.deletedForEveryone
+          ? DELETED_MESSAGE_PLACEHOLDER
+          : lastVisible.body.slice(0, 140)
+        : (thread.messages?.length || existingMsgs.length) > 0
+          ? 'No messages yet'
+          : thread.lastMessage;
+      return {
+        ...thread,
+        messages: mergedMsgs,
+        pinnedMessageIds,
+        lastMessage,
+        lastMessageSenderId: lastVisible ? lastVisible.senderId : undefined,
+        deletedMessageIds: tombstones ? Array.from(tombstones) : thread.deletedMessageIds,
+      };
+    },
+    [recordDeletedTombstones]
+  );
+
+  useEffect(() => {
+    if (user?.uid) {
+      hydrateTombstonesForUser(user.uid);
+    } else {
+      deletedMsgTombstonesRef.current = {};
+    }
+  }, [user?.uid, hydrateTombstonesForUser]);
+
   const navigateTo = (section: NavSection) => {
+    if (typeof window !== 'undefined') {
+      scrollPositionsRef.current[activeNav] = window.scrollY;
+    }
+    preloadNavSection(section);
     setActiveNav(section);
+    if (section === 'academics' || section === 'marketplace' || section === 'events') {
+      setSecondaryReady(true);
+    }
     if (typeof window !== 'undefined') {
       const targetPath =
         section === 'privacy'
@@ -268,15 +494,78 @@ export default function App() {
       if (window.location.pathname !== targetPath) {
         window.history.pushState({ section }, '', targetPath);
       }
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      const savedY = scrollPositionsRef.current[section] ?? 0;
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: savedY, behavior: 'auto' });
+      });
     }
   };
 
   useEffect(() => {
-    const onPopState = () => setActiveNav(getNavFromPathname());
+    const onPopState = () => {
+      setActiveNav(getNavFromPathname());
+      const parsed = parseFirebaseActionLinkParams(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+      setAuthAction(parsed.isActionRoute || parsed.mode !== null ? parsed : null);
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  // Safe static asset Cache API warm + idle preload for popular tabs
+  useEffect(() => {
+    const runIdleWarm = () => {
+      setSecondaryReady(true);
+      void warmSafeStaticAssetCache([
+        '/favicon.svg',
+        '/facepoi-campus-logo-120.png',
+        '/facepoi-campus-logo.png',
+      ]);
+      void loadMessagesView();
+      void loadAcademicHubView();
+      void loadMarketplaceView();
+      void loadAuthVerifyModal();
+    };
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    const cancelRic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+    if (typeof ric === 'function') {
+      const id = ric(runIdleWarm, { timeout: 1200 });
+      return () => cancelRic?.(id);
+    }
+    const timer = window.setTimeout(runIdleWarm, 350);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const clearResetLinkParams = useCallback((returnHome = false) => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mode');
+    url.searchParams.delete('oobCode');
+    url.searchParams.delete('apiKey');
+    url.searchParams.delete('lang');
+    url.searchParams.delete('continueUrl');
+    const cleanHash = url.hash.includes('oobCode=') || url.hash.includes('mode=') ? '' : url.hash;
+    const targetPath = returnHome ? '/' : url.pathname;
+    const next = `${targetPath}${url.search}${cleanHash}`;
+    window.history.replaceState({}, '', next);
+  }, []);
+
+  // Immediately scrub sensitive oobCode / mode / apiKey params from the address bar once captured in state
+  useEffect(() => {
+    if (!authAction || typeof window === 'undefined') return;
+    const hasQueryAction =
+      window.location.search.includes('oobCode=') ||
+      window.location.search.includes('mode=') ||
+      window.location.search.includes('apiKey=');
+    const hasHashAction =
+      window.location.hash.includes('oobCode=') || window.location.hash.includes('mode=');
+    if (hasQueryAction || hasHashAction) {
+      clearResetLinkParams(false);
+    }
+  }, [authAction, clearResetLinkParams]);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -380,22 +669,93 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Load user's private profile (Firestore + resilient server fallback with Bearer auth)
+  // Validate initial Firestore connectivity and flush queued writes whenever connectivity returns
+  useEffect(() => {
+    void testConnection();
+    const handleOnline = () => {
+      void waitForFirestoreWrites();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, []);
+
+  // Load user's private profile (Firestore authoritative; auto-seeds missing profile doc safely)
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
+    let seedAttempted = false;
     const fetchAuthedProfile = async () => {
       const token = await user.getIdToken().catch(() => null);
       const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
       const r = await fetch(`/api/student/profile/${encodeURIComponent(user.uid)}`, { headers });
+      if (!r.ok) return null;
       return r.json();
+    };
+    const ensureFirestoreUserDoc = async (seedSource?: StudentProfile | null) => {
+      if (seedAttempted || !user.email) return;
+      seedAttempted = true;
+      const targetUniId = seedSource?.universityId || activeUniversity.id || 'uniben';
+      const uni = universities.find((u) => u.id === targetUniId) || activeUniversity;
+      const initialStatus =
+        seedSource?.verificationStatus === 'pending' ||
+        seedSource?.verificationStatus === 'manual_review' ||
+        seedSource?.verificationStatus === 'source_unavailable'
+          ? seedSource.verificationStatus
+          : 'unverified';
+      const { privateDoc, publicDoc } = buildInitialUserDocPayloads(
+        {
+          ownerId: user.uid,
+          email: user.email,
+          fullName:
+            seedSource?.fullName ||
+            user.displayName ||
+            user.email.split('@')[0] ||
+            'Student',
+          universityId: targetUniId,
+          universityShortName: uni.shortName,
+          faculty: seedSource?.faculty,
+          department: seedSource?.department,
+          level: seedSource?.level || '100L',
+          studentCategory: seedSource?.studentCategory,
+          admissionYear: seedSource?.admissionYear,
+          matricNumber: seedSource?.matricNumber,
+          identityKey: seedSource?.identityKey,
+          verificationStatus: initialStatus,
+          bio: seedSource?.bio || '',
+          avatarUrl: seedSource?.avatarUrl || user.photoURL || undefined,
+          avatarDataUrl: seedSource?.avatarDataUrl,
+          coverUrl: seedSource?.coverUrl,
+          coverDataUrl: seedSource?.coverDataUrl,
+          age: seedSource?.age,
+          birthYear: seedSource?.birthYear,
+          birthDate: seedSource?.birthDate,
+        },
+        serverTimestamp()
+      );
+      try {
+        await setDoc(doc(db, 'users', user.uid), privateDoc, { merge: false });
+        const pubSnap = await getDoc(doc(db, 'publicProfiles', user.uid)).catch(() => null);
+        if (!pubSnap || !pubSnap.exists()) {
+          await setDoc(doc(db, 'publicProfiles', user.uid), publicDoc, { merge: false });
+        }
+      } catch (err) {
+        console.warn('Could not auto-create initial Firestore profile doc:', err);
+      }
     };
     const hydrateFromServer = () => {
       fetchAuthedProfile()
         .then((d) => {
-          if (d?.profile) setProfile(d.profile);
-          else setProfile(null);
+          if (cancelled) return;
+          if (d?.profile) {
+            setProfile(d.profile);
+            void ensureFirestoreUserDoc(d.profile as StudentProfile);
+          } else {
+            void ensureFirestoreUserDoc(null);
+          }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!cancelled) void ensureFirestoreUserDoc(null);
+        });
     };
 
     const unsub = onSnapshot(
@@ -408,6 +768,7 @@ export default function App() {
         const d = snap.data();
         fetchAuthedProfile()
           .then((srv) => {
+            if (cancelled) return;
             const sp = srv?.profile as StudentProfile | null;
             const resolvedFounder =
               sp?.role === FOUNDER_OWNER_ROLE ||
@@ -493,8 +854,11 @@ export default function App() {
         hydrateFromServer();
       }
     );
-    return () => unsub();
-  }, [user]);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [user, activeUniversity.id]);
 
   // Live Firestore department matriculation rules per selected university (scalable to 100+ campuses)
   useEffect(() => {
@@ -581,11 +945,131 @@ export default function App() {
     };
   }, [activeUniversityId, watchedUniversityId]);
 
-  // Public live collections (Firestore + dual-layer server social sync)
+  // Instant safe IndexedDB hydration for public non-sensitive campus data (never private messages/auth)
+  useEffect(() => {
+    let active = true;
+    void Promise.allSettled([
+      readPublicCache<CampusPost[]>('posts_public', true).then((hit) => {
+        if (active && hit?.data?.length) {
+          setPosts((prev) => (prev.length === 0 ? hit.data : prev));
+          setFeedLoading(false);
+          setFeedRefreshing(true);
+        }
+      }),
+      readPublicCache<CampusStory[]>('stories_public', true).then((hit) => {
+        if (active && hit?.data?.length) {
+          setStories((prev) => (prev.length === 0 ? hit.data.filter((s) => isStoryActive(s)) : prev));
+        }
+      }),
+      readPublicCache<UniversityRecord[]>('universities_public', true).then((hit) => {
+        if (active && hit?.data?.length) {
+          setFirestoreUniversities((prev) => (prev.length === 0 ? hit.data : prev));
+        }
+      }),
+      readPublicCache<AcademicResource[]>('resources_public', true).then((hit) => {
+        if (active && hit?.data?.length) {
+          setResources((prev) => (prev.length === 0 ? hit.data : prev));
+        }
+      }),
+      readPublicCache<MarketplaceListing[]>('marketplace_public', true).then((hit) => {
+        if (active && hit?.data?.length) {
+          setListings((prev) => (prev.length === 0 ? hit.data : prev));
+        }
+      }),
+      readPublicCache<CampusEventItem[]>('events_public', true).then((hit) => {
+        if (active && hit?.data?.length) {
+          setEvents((prev) => (prev.length === 0 ? hit.data : prev));
+        }
+      }),
+      readPublicCache<PublicProfileCard[]>('public_profiles', true).then((hit) => {
+        if (active && hit?.data?.length) {
+          setPublicProfiles((prev) => (prev.length === 0 ? hit.data : prev));
+        }
+      }),
+    ]);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const mapPostDoc = useCallback((d: QueryDocumentSnapshot<DocumentData>): CampusPost => {
+    const data = d.data();
+    return {
+      id: d.id,
+      authorId: data.authorId,
+      authorName: data.authorName,
+      authorHandle: data.authorHandle || 'student',
+      authorAvatar: data.authorAvatar,
+      authorFaculty: data.authorFaculty || '',
+      authorVerified: Boolean(data.authorVerified),
+      universityId: data.universityId,
+      department: data.department,
+      category: data.category,
+      body: data.body,
+      hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
+      tags: Array.isArray(data.tags) ? data.tags : undefined,
+      mentions: Array.isArray(data.mentions) ? data.mentions : undefined,
+      feeling: data.feeling,
+      activity: data.activity,
+      location: data.location,
+      gifUrl: data.gifUrl,
+      poll: data.poll,
+      mediaDataUrl: data.mediaDataUrl,
+      mediaType: data.mediaType,
+      mediaChecksum: data.mediaChecksum,
+      mediaItems: Array.isArray(data.mediaItems) ? data.mediaItems : undefined,
+      isOfficial: Boolean(data.isOfficial),
+      visibility: data.visibility || 'public',
+      isEdited: Boolean(data.isEdited),
+      editedAt: data.editedAt ? formatTimestampIso(data.editedAt) : undefined,
+      likedBy: Array.isArray(data.likedBy) ? data.likedBy : [],
+      repostedBy: Array.isArray(data.repostedBy) ? data.repostedBy : [],
+      bookmarkedBy: Array.isArray(data.bookmarkedBy) ? data.bookmarkedBy : [],
+      likesCount: Number(data.likesCount || 0),
+      commentsCount: Number(data.commentsCount || 0),
+      repostsCount: Number(data.repostsCount || 0),
+      createdAt: formatTimestampIso(data.createdAt),
+    };
+  }, []);
+
+  const loadMorePosts = useCallback(async () => {
+    const cursor = lastPostDocRef.current;
+    if (!cursor || loadingMorePosts) return;
+    setLoadingMorePosts(true);
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'posts'),
+          where('visibility', '==', 'public'),
+          orderBy('createdAt', 'desc'),
+          startAfter(cursor),
+          limit(15)
+        )
+      );
+      if (snap.docs.length > 0) {
+        lastPostDocRef.current = snap.docs[snap.docs.length - 1];
+        const olderPosts = snap.docs.map(mapPostDoc);
+        setPosts((prev) => {
+          const map = new Map<string, CampusPost>();
+          for (const p of prev) map.set(p.id, p);
+          for (const p of olderPosts) if (!map.has(p.id)) map.set(p.id, p);
+          return Array.from(map.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+        });
+      }
+      setHasMorePosts(snap.docs.length === 15);
+    } catch {
+      // keep existing posts intact on transient failure
+    } finally {
+      setLoadingMorePosts(false);
+    }
+  }, [loadingMorePosts, mapPostDoc]);
+
+  // Essential home collections loaded immediately in parallel (Firestore + deduplicated server sync)
   useEffect(() => {
     const mergeServerPosts = (fsList: CampusPost[]) => {
-      fetch('/api/social/posts')
-        .then((r) => r.json())
+      dedupedFetchJson<{ posts?: CampusPost[] }>('/api/social/posts', { ttlMs: 15_000 })
         .then((d) => {
           const srvList: CampusPost[] = Array.isArray(d?.posts) ? d.posts : [];
           const map = new Map<string, CampusPost>();
@@ -594,20 +1078,45 @@ export default function App() {
             const existing = map.get(p.id);
             map.set(p.id, existing ? { ...existing, ...p } : p);
           }
-          setPosts(
-            Array.from(map.values()).sort(
-              (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-            )
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
           );
+          if (merged.length > 0 || fsList.length === 0) {
+            setPosts((prev) => {
+              // Preserve paginated older posts when the live top page refreshes
+              const combined = new Map<string, CampusPost>();
+              for (const p of prev) combined.set(p.id, p);
+              for (const p of merged) combined.set(p.id, p);
+              return Array.from(combined.values()).sort(
+                (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+              );
+            });
+            if (merged.length > 0) {
+              void writePublicCache('posts_public', merged.slice(0, 20));
+            }
+          }
         })
         .catch(() => {
-          if (fsList.length > 0) setPosts(fsList);
+          if (fsList.length > 0) {
+            setPosts((prev) => {
+              const combined = new Map<string, CampusPost>();
+              for (const p of prev) combined.set(p.id, p);
+              for (const p of fsList) combined.set(p.id, p);
+              return Array.from(combined.values()).sort(
+                (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+              );
+            });
+            void writePublicCache('posts_public', fsList.slice(0, 20));
+          }
+        })
+        .finally(() => {
+          setFeedLoading(false);
+          setFeedRefreshing(false);
         });
     };
 
     const mergeServerStories = (fsStories: CampusStory[]) => {
-      fetch('/api/social/stories')
-        .then((r) => r.json())
+      dedupedFetchJson<{ stories?: CampusStory[] }>('/api/social/stories', { ttlMs: 15_000 })
         .then((d) => {
           const srvStories: CampusStory[] = Array.isArray(d?.stories) ? d.stories : [];
           const map = new Map<string, CampusStory>();
@@ -620,14 +1129,20 @@ export default function App() {
               map.set(s.id, existing ? { ...existing, ...s } : s);
             }
           }
-          setStories(
-            Array.from(map.values()).sort(
-              (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-            )
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
           );
+          setStories(merged);
+          if (merged.length > 0) {
+            void writePublicCache('stories_public', merged.slice(0, 25));
+          }
         })
         .catch(() => {
-          setStories(fsStories.filter((s) => isStoryActive(s)));
+          const active = fsStories.filter((s) => isStoryActive(s));
+          setStories(active);
+          if (active.length > 0) {
+            void writePublicCache('stories_public', active.slice(0, 25));
+          }
         });
     };
 
@@ -637,62 +1152,31 @@ export default function App() {
     const unsubUnis = onSnapshot(
       query(collection(db, 'universities'), where('active', '==', true), limit(50)),
       (snap) => {
-        setFirestoreUniversities(
-          snap.docs.map((d) => ({ id: d.id, ...d.data() } as UniversityRecord))
-        );
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as UniversityRecord));
+        setFirestoreUniversities(list);
+        if (list.length > 0) void writePublicCache('universities_public', list);
       },
       () => {}
     );
 
     const unsubPosts = onSnapshot(
-      query(collection(db, 'posts'), where('visibility', '==', 'public'), orderBy('createdAt', 'desc'), limit(40)),
+      query(collection(db, 'posts'), where('visibility', '==', 'public'), orderBy('createdAt', 'desc'), limit(15)),
       (snap) => {
-        const fsList: CampusPost[] = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            authorId: data.authorId,
-            authorName: data.authorName,
-            authorHandle: data.authorHandle || 'student',
-            authorAvatar: data.authorAvatar,
-            authorFaculty: data.authorFaculty || '',
-            authorVerified: Boolean(data.authorVerified),
-            universityId: data.universityId,
-            department: data.department,
-            category: data.category,
-            body: data.body,
-            hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
-            tags: Array.isArray(data.tags) ? data.tags : undefined,
-            mentions: Array.isArray(data.mentions) ? data.mentions : undefined,
-            feeling: data.feeling,
-            activity: data.activity,
-            location: data.location,
-            gifUrl: data.gifUrl,
-            poll: data.poll,
-            mediaDataUrl: data.mediaDataUrl,
-            mediaType: data.mediaType,
-            mediaChecksum: data.mediaChecksum,
-            mediaItems: Array.isArray(data.mediaItems) ? data.mediaItems : undefined,
-            isOfficial: Boolean(data.isOfficial),
-            visibility: data.visibility || 'public',
-            isEdited: Boolean(data.isEdited),
-            editedAt: data.editedAt ? formatTimestampIso(data.editedAt) : undefined,
-            likedBy: Array.isArray(data.likedBy) ? data.likedBy : [],
-            repostedBy: Array.isArray(data.repostedBy) ? data.repostedBy : [],
-            bookmarkedBy: Array.isArray(data.bookmarkedBy) ? data.bookmarkedBy : [],
-            likesCount: Number(data.likesCount || 0),
-            commentsCount: Number(data.commentsCount || 0),
-            repostsCount: Number(data.repostsCount || 0),
-            createdAt: formatTimestampIso(data.createdAt),
-          };
-        });
+        if (snap.docs.length > 0) {
+          lastPostDocRef.current = snap.docs[snap.docs.length - 1];
+        }
+        setHasMorePosts(snap.docs.length === 15);
+        const fsList = snap.docs.map(mapPostDoc);
         mergeServerPosts(fsList);
       },
-      () => {}
+      () => {
+        setFeedLoading(false);
+        setFeedRefreshing(false);
+      }
     );
 
     const unsubStories = onSnapshot(
-      query(collection(db, 'stories'), orderBy('createdAt', 'desc'), limit(40)),
+      query(collection(db, 'stories'), orderBy('createdAt', 'desc'), limit(25)),
       (snap) => {
         const fsStories: CampusStory[] = snap.docs.map((d) => {
           const data = d.data();
@@ -722,34 +1206,44 @@ export default function App() {
       () => {}
     );
 
+    return () => {
+      unsubUnis();
+      unsubPosts();
+      unsubStories();
+    };
+  }, [mapPostDoc]);
+
+  // Secondary collections start right after initial paint (or immediately on tab click)
+  useEffect(() => {
+    if (!secondaryReady) return;
     const unsubRes = onSnapshot(
-      query(collection(db, 'academicResources'), orderBy('createdAt', 'desc'), limit(40)),
+      query(collection(db, 'academicResources'), orderBy('createdAt', 'desc'), limit(30)),
       (snap) => {
-        setResources(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              contributorId: data.contributorId,
-              contributorName: data.contributorName,
-              universityId: data.universityId,
-              faculty: data.faculty,
-              department: data.department,
-              courseCode: data.courseCode,
-              title: data.title,
-              description: data.description,
-              resourceType: data.resourceType,
-              level: data.level,
-              resourceUrl: data.resourceUrl,
-              fileName: data.fileName,
-              fileSizeBytes: data.fileSizeBytes,
-              fileChecksum: data.fileChecksum,
-              verified: Boolean(data.verified),
-              downloads: Number(data.downloads || 0),
-              createdAt: formatTimestampIso(data.createdAt),
-            };
-          })
-        );
+        const list = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            contributorId: data.contributorId,
+            contributorName: data.contributorName,
+            universityId: data.universityId,
+            faculty: data.faculty,
+            department: data.department,
+            courseCode: data.courseCode,
+            title: data.title,
+            description: data.description,
+            resourceType: data.resourceType,
+            level: data.level,
+            resourceUrl: data.resourceUrl,
+            fileName: data.fileName,
+            fileSizeBytes: data.fileSizeBytes,
+            fileChecksum: data.fileChecksum,
+            verified: Boolean(data.verified),
+            downloads: Number(data.downloads || 0),
+            createdAt: formatTimestampIso(data.createdAt),
+          };
+        });
+        setResources(list);
+        if (list.length > 0) void writePublicCache('resources_public', list);
       },
       () => {}
     );
@@ -759,73 +1253,70 @@ export default function App() {
         collection(db, 'marketplace'),
         where('status', 'in', ['active', 'reserved', 'sold']),
         orderBy('createdAt', 'desc'),
-        limit(40)
+        limit(25)
       ),
       (snap) => {
-        setListings(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              sellerId: data.sellerId,
-              sellerName: data.sellerName,
-              sellerVerified: Boolean(data.sellerVerified),
-              universityId: data.universityId,
-              listingType: data.listingType,
-              title: data.title,
-              description: data.description,
-              priceNgn: Number(data.priceNgn || 0),
-              priceUnit: data.priceUnit,
-              location: data.location,
-              facilities: Array.isArray(data.facilities) ? data.facilities : undefined,
-              imageDataUrl: data.imageDataUrl,
-              status: data.status,
-              verifiedListing: Boolean(data.verifiedListing),
-              createdAt: formatTimestampIso(data.createdAt),
-            };
-          })
-        );
+        const list = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            sellerId: data.sellerId,
+            sellerName: data.sellerName,
+            sellerVerified: Boolean(data.sellerVerified),
+            universityId: data.universityId,
+            listingType: data.listingType,
+            title: data.title,
+            description: data.description,
+            priceNgn: Number(data.priceNgn || 0),
+            priceUnit: data.priceUnit,
+            location: data.location,
+            facilities: Array.isArray(data.facilities) ? data.facilities : undefined,
+            imageDataUrl: data.imageDataUrl,
+            status: data.status,
+            verifiedListing: Boolean(data.verifiedListing),
+            createdAt: formatTimestampIso(data.createdAt),
+          };
+        });
+        setListings(list);
+        if (list.length > 0) void writePublicCache('marketplace_public', list);
       },
       () => {}
     );
 
     const unsubEvents = onSnapshot(
-      query(collection(db, 'events'), orderBy('createdAt', 'desc'), limit(40)),
+      query(collection(db, 'events'), orderBy('createdAt', 'desc'), limit(25)),
       (snap) => {
-        setEvents(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              authorId: data.authorId,
-              organizer: data.organizer,
-              universityId: data.universityId,
-              kind: data.kind,
-              title: data.title,
-              summary: data.summary,
-              dateLabel: data.dateLabel,
-              venue: data.venue,
-              externalUrl: data.externalUrl,
-              deadlineLabel: data.deadlineLabel,
-              isOfficialAnnouncement: Boolean(data.isOfficialAnnouncement),
-              attendeeIds: Array.isArray(data.attendeeIds) ? data.attendeeIds : [],
-              createdAt: formatTimestampIso(data.createdAt),
-            };
-          })
-        );
+        const list = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            authorId: data.authorId,
+            organizer: data.organizer,
+            universityId: data.universityId,
+            kind: data.kind,
+            title: data.title,
+            summary: data.summary,
+            dateLabel: data.dateLabel,
+            venue: data.venue,
+            externalUrl: data.externalUrl,
+            deadlineLabel: data.deadlineLabel,
+            isOfficialAnnouncement: Boolean(data.isOfficialAnnouncement),
+            attendeeIds: Array.isArray(data.attendeeIds) ? data.attendeeIds : [],
+            createdAt: formatTimestampIso(data.createdAt),
+          };
+        });
+        setEvents(list);
+        if (list.length > 0) void writePublicCache('events_public', list);
       },
       () => {}
     );
 
     return () => {
-      unsubUnis();
-      unsubPosts();
-      unsubStories();
       unsubRes();
       unsubMkt();
       unsubEvents();
     };
-  }, []);
+  }, [secondaryReady]);
 
   // Load threaded comments when a post is expanded (Firestore + server store)
   useEffect(() => {
@@ -880,15 +1371,13 @@ export default function App() {
           setThreads((prev) => {
             const map = new Map<string, ChatThread>();
             for (const ft of fsThreads) {
-              const cachedMsgs = (prev.find((p) => p.id === ft.id)?.messages || [])
-                .filter((m) => !m.deletedFor?.includes(user.uid));
-              map.set(ft.id, { ...ft, messages: cachedMsgs });
+              const prevMsgs = prev.find((p) => p.id === ft.id)?.messages || [];
+              map.set(ft.id, applyThreadTombstones(ft, user.uid, prevMsgs));
             }
             for (const st of srvList) {
               const existing = map.get(st.id);
-              const mergedMsgs = (st.messages?.length ? st.messages : existing?.messages || [])
-                .filter((m: ChatMessage) => !m.deletedFor?.includes(user.uid));
-              map.set(st.id, { ...(existing || {}), ...st, messages: mergedMsgs });
+              const existingMsgs = existing?.messages || [];
+              map.set(st.id, applyThreadTombstones({ ...(existing || {}), ...st }, user.uid, existingMsgs));
             }
             return Array.from(map.values()).sort(
               (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
@@ -896,7 +1385,13 @@ export default function App() {
           });
         })
         .catch(() => {
-          if (fsThreads.length > 0) setThreads(fsThreads);
+          if (fsThreads.length > 0) {
+            setThreads((prev) =>
+              fsThreads.map((ft) =>
+                applyThreadTombstones(ft, user.uid, prev.find((p) => p.id === ft.id)?.messages || [])
+              )
+            );
+          }
         });
     };
 
@@ -981,18 +1476,42 @@ export default function App() {
     };
   }, [user]);
 
-  // Load user's presence privacy settings
+  // Load user's presence privacy settings (Firestore authoritative + optional server fallback)
   useEffect(() => {
     if (!user?.uid) {
       setPresencePrivacy(DEFAULT_PRESENCE_PRIVACY);
       return;
     }
-    fetch(`/api/presence/privacy/${encodeURIComponent(user.uid)}`)
-      .then((r) => r.json())
-      .then((d) => {
-        if (d?.ok && d?.privacy) setPresencePrivacy(d.privacy as PresencePrivacySettings);
-      })
-      .catch(() => {});
+    const unsub = onSnapshot(
+      doc(db, 'presencePrivacy', user.uid),
+      (snap) => {
+        if (snap.exists()) {
+          const d = snap.data();
+          setPresencePrivacy({
+            activeStatusEnabled: d.activeStatusEnabled !== false,
+            onlineVisibility: d.onlineVisibility || DEFAULT_PRESENCE_PRIVACY.onlineVisibility,
+            lastActiveVisibility: d.lastActiveVisibility || DEFAULT_PRESENCE_PRIVACY.lastActiveVisibility,
+            blockedUserIds: Array.isArray(d.blockedUserIds) ? (d.blockedUserIds as string[]) : [],
+          });
+          return;
+        }
+        fetch(`/api/presence/privacy/${encodeURIComponent(user.uid)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d?.ok && d?.privacy) setPresencePrivacy(d.privacy as PresencePrivacySettings);
+          })
+          .catch(() => {});
+      },
+      () => {
+        fetch(`/api/presence/privacy/${encodeURIComponent(user.uid)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d?.ok && d?.privacy) setPresencePrivacy(d.privacy as PresencePrivacySettings);
+          })
+          .catch(() => {});
+      }
+    );
+    return () => unsub();
   }, [user?.uid]);
 
   // Real-time WebSocket Gateway for Multi-Device Presence, Typing, Messages, Stories, Posts & Profiles
@@ -1103,14 +1622,11 @@ export default function App() {
         } else if (data.type === 'thread_update' && data.thread) {
           const thr = data.thread as ChatThread;
           setThreads((prev) => {
-            const exists = prev.some((t) => t.id === thr.id);
-            const next = exists
-              ? prev.map((t) =>
-                  t.id === thr.id
-                    ? { ...thr, messages: thr.messages?.length ? thr.messages : t.messages }
-                    : t
-                )
-              : [thr, ...prev];
+            const existing = prev.find((t) => t.id === thr.id);
+            const cleanThr = applyThreadTombstones(thr, user.uid, existing?.messages || []);
+            const next = existing
+              ? prev.map((t) => (t.id === cleanThr.id ? cleanThr : t))
+              : [cleanThr, ...prev];
             return next.sort(
               (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
             );
@@ -1122,11 +1638,25 @@ export default function App() {
           data.thread
         ) {
           const thr = data.thread as ChatThread;
-          const sanitizedMsgs = (thr.messages || []).filter((m) => !m.deletedFor?.includes(user?.uid || ''));
-          const cleanThr = { ...thr, messages: sanitizedMsgs };
+          if (
+            data.type === 'chat_message_delete' &&
+            data.scope === 'me' &&
+            data.deletedBy === user.uid &&
+            data.messageId
+          ) {
+            recordDeletedTombstones(user.uid, thr.id, [String(data.messageId)]);
+          }
           setThreads((prev) => {
-            const exists = prev.some((t) => t.id === cleanThr.id);
-            const next = exists ? prev.map((t) => (t.id === cleanThr.id ? cleanThr : t)) : [cleanThr, ...prev];
+            const existing = prev.find((t) => t.id === thr.id);
+            // For delete events, trust server's authoritative visible list while preserving local tombstones
+            const baseExisting =
+              data.type === 'chat_message_delete'
+                ? []
+                : existing?.messages || [];
+            const cleanThr = applyThreadTombstones(thr, user.uid, baseExisting);
+            const next = existing
+              ? prev.map((t) => (t.id === cleanThr.id ? cleanThr : t))
+              : [cleanThr, ...prev];
             return next.sort(
               (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
             );
@@ -1323,12 +1853,33 @@ export default function App() {
 
     refreshNotificationsFromServer();
 
-    fetch(`/api/notifications/preferences/${encodeURIComponent(uid)}`)
-      .then((r) => r.json())
-      .then((d) => {
-        if (active && d?.preferences) setNotificationPreferences(d.preferences);
-      })
-      .catch(() => {});
+    const unsubNotifPrefs = onSnapshot(
+      doc(db, 'notificationPreferences', uid),
+      (snap) => {
+        if (!active) return;
+        if (snap.exists()) {
+          const data = snap.data() as { prefs?: NotificationPreferences };
+          if (data?.prefs && typeof data.prefs === 'object') {
+            setNotificationPreferences(data.prefs);
+            return;
+          }
+        }
+        fetch(`/api/notifications/preferences/${encodeURIComponent(uid)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (active && d?.preferences) setNotificationPreferences(d.preferences);
+          })
+          .catch(() => {});
+      },
+      () => {
+        fetch(`/api/notifications/preferences/${encodeURIComponent(uid)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (active && d?.preferences) setNotificationPreferences(d.preferences);
+          })
+          .catch(() => {});
+      }
+    );
 
     fetch(`/api/notifications/devices/${encodeURIComponent(uid)}`)
       .then((r) => r.json())
@@ -1405,6 +1956,7 @@ export default function App() {
 
     return () => {
       active = false;
+      unsubNotifPrefs();
       es.close();
       window.removeEventListener('online', refreshNotificationsFromServer);
       document.removeEventListener('visibilitychange', onVisibilityOrOnline);
@@ -1423,83 +1975,160 @@ export default function App() {
       .then((r) => r.json())
       .then((d) => {
         if (d?.thread) {
-          setThreads((prev) => prev.map((t) => (t.id === resolvedThreadId ? d.thread : t)));
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.id === resolvedThreadId
+                ? applyThreadTombstones(d.thread as ChatThread, user.uid, t.messages || [])
+                : t
+            )
+          );
         }
       })
       .catch(() => {});
 
     const unsub = onSnapshot(
-      query(collection(db, 'threads', resolvedThreadId, 'messages'), orderBy('createdAt', 'asc'), limit(80)),
+      query(collection(db, 'threads', resolvedThreadId, 'messages'), orderBy('createdAt', 'desc'), limit(35)),
       (snap) => {
-        const fsMsgs: ChatMessage[] = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            senderId: data.senderId,
-            senderName: data.senderName,
-            senderAvatar: data.senderAvatar,
-            body: data.body,
-            mediaDataUrl: data.mediaDataUrl,
-            mediaUrl: data.mediaUrl,
-            mediaType: data.mediaType,
-            fileName: data.fileName,
-            mimeType: data.mimeType,
-            durationSec: data.durationSec,
-            replyTo: data.replyTo,
-            forwardedFrom: data.forwardedFrom,
-            reactions: data.reactions,
-            isEdited: Boolean(data.isEdited),
-            editedAt: data.editedAt ? formatTimestampIso(data.editedAt) : undefined,
-            deletedFor: Array.isArray(data.deletedFor) ? data.deletedFor : [],
-            deletedForEveryone: Boolean(data.deletedForEveryone),
-            createdAt: formatTimestampIso(data.createdAt),
-          };
-        });
+        if (snap.docs.length > 0) {
+          oldestMsgDocByThreadRef.current[resolvedThreadId] = snap.docs[snap.docs.length - 1];
+        }
+        setHasOlderMessagesByThread((prev) => ({
+          ...prev,
+          [resolvedThreadId]: snap.docs.length === 35,
+        }));
+        const fsMsgs: ChatMessage[] = snap.docs
+          .slice()
+          .reverse()
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              senderId: data.senderId,
+              senderName: data.senderName,
+              senderAvatar: data.senderAvatar,
+              body: data.body,
+              mediaDataUrl: data.mediaDataUrl,
+              mediaUrl: data.mediaUrl,
+              mediaType: data.mediaType,
+              fileName: data.fileName,
+              mimeType: data.mimeType,
+              durationSec: data.durationSec,
+              replyTo: data.replyTo,
+              forwardedFrom: data.forwardedFrom,
+              reactions: data.reactions,
+              pinnedBy: Array.isArray(data.pinnedBy) ? data.pinnedBy : undefined,
+              isEdited: Boolean(data.isEdited),
+              editedAt: data.editedAt ? formatTimestampIso(data.editedAt) : undefined,
+              deletedFor: Array.isArray(data.deletedFor) ? data.deletedFor : [],
+              deletedForEveryone: Boolean(data.deletedForEveryone),
+              deletedAt: data.deletedAt ? formatTimestampIso(data.deletedAt) : undefined,
+              deletedBy: data.deletedBy,
+              createdAt: formatTimestampIso(data.createdAt),
+            };
+          });
         setThreads((prev) =>
           prev.map((t) => {
             if (t.id !== resolvedThreadId) return t;
-            const map = new Map<string, ChatMessage>();
-            for (const m of t.messages || []) map.set(m.id, m);
-            for (const m of fsMsgs) {
-              const existing = map.get(m.id);
-              const mergedDeletedFor = Array.from(
-                new Set([...(existing?.deletedFor || []), ...(m.deletedFor || [])])
-              );
-              const isDelEveryone = Boolean(existing?.deletedForEveryone || m.deletedForEveryone);
-              map.set(m.id, {
-                ...(existing || {}),
-                ...m,
-                deletedFor: mergedDeletedFor,
-                deletedForEveryone: isDelEveryone,
-                ...(isDelEveryone
-                  ? {
-                      body: 'This message was deleted',
-                      mediaDataUrl: undefined,
-                      mediaUrl: undefined,
-                      fileName: undefined,
-                      mimeType: undefined,
-                      durationSec: undefined,
-                    }
-                  : {}),
-              });
-            }
-            const merged = Array.from(map.values())
-              .filter((m) => !m.deletedFor?.includes(user.uid))
-              .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-            return { ...t, messages: merged };
+            const tombstones = deletedMsgTombstonesRef.current[resolvedThreadId];
+            const merged = mergeThreadMessagesWithTombstones(t.messages || [], fsMsgs, user.uid, tombstones);
+            const lastVisible = merged[merged.length - 1];
+            return {
+              ...t,
+              messages: merged,
+              pinnedMessageIds: (t.pinnedMessageIds || []).filter((pid) => {
+                if (tombstones?.has(pid)) return false;
+                const found = merged.find((m) => m.id === pid);
+                return !found?.deletedForEveryone;
+              }),
+              lastMessage: lastVisible
+                ? lastVisible.deletedForEveryone
+                  ? DELETED_MESSAGE_PLACEHOLDER
+                  : lastVisible.body.slice(0, 140)
+                : merged.length === 0 && (t.messages?.length || fsMsgs.length) > 0
+                  ? 'No messages yet'
+                  : t.lastMessage,
+            };
           })
         );
       },
       () => {}
     );
     return () => unsub();
-  }, [user, resolvedThreadId]);
+  }, [user, resolvedThreadId, applyThreadTombstones]);
+
+  const handleLoadOlderMessages = useCallback(
+    async (threadId: string) => {
+      if (!user || loadingOlderMessages) return;
+      const oldestDoc = oldestMsgDocByThreadRef.current[threadId];
+      if (!oldestDoc) return;
+      setLoadingOlderMessages(true);
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'threads', threadId, 'messages'),
+            orderBy('createdAt', 'desc'),
+            startAfter(oldestDoc),
+            limit(35)
+          )
+        );
+        if (snap.docs.length > 0) {
+          oldestMsgDocByThreadRef.current[threadId] = snap.docs[snap.docs.length - 1];
+          const olderMsgs: ChatMessage[] = snap.docs
+            .slice()
+            .reverse()
+            .map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                senderId: data.senderId,
+                senderName: data.senderName,
+                senderAvatar: data.senderAvatar,
+                body: data.body,
+                mediaDataUrl: data.mediaDataUrl,
+                mediaUrl: data.mediaUrl,
+                mediaType: data.mediaType,
+                fileName: data.fileName,
+                mimeType: data.mimeType,
+                durationSec: data.durationSec,
+                replyTo: data.replyTo,
+                forwardedFrom: data.forwardedFrom,
+                reactions: data.reactions,
+                pinnedBy: Array.isArray(data.pinnedBy) ? data.pinnedBy : undefined,
+                isEdited: Boolean(data.isEdited),
+                editedAt: data.editedAt ? formatTimestampIso(data.editedAt) : undefined,
+                deletedFor: Array.isArray(data.deletedFor) ? data.deletedFor : [],
+                deletedForEveryone: Boolean(data.deletedForEveryone),
+                deletedAt: data.deletedAt ? formatTimestampIso(data.deletedAt) : undefined,
+                deletedBy: data.deletedBy,
+                createdAt: formatTimestampIso(data.createdAt),
+              };
+            });
+          setThreads((prev) =>
+            prev.map((t) => {
+              if (t.id !== threadId) return t;
+              const tombstones = deletedMsgTombstonesRef.current[threadId];
+              const merged = mergeThreadMessagesWithTombstones(t.messages || [], olderMsgs, user.uid, tombstones);
+              return { ...t, messages: merged };
+            })
+          );
+        }
+        setHasOlderMessagesByThread((prev) => ({
+          ...prev,
+          [threadId]: snap.docs.length === 35,
+        }));
+      } catch {
+        // keep loaded messages intact
+      } finally {
+        setLoadingOlderMessages(false);
+      }
+    },
+    [user, loadingOlderMessages]
+  );
 
   // Public profiles directory subscription with server-store merge
   useEffect(() => {
     const mergeServerProfiles = (firestoreProfiles: PublicProfileCard[]) => {
-      fetch('/api/student/public-profiles')
-        .then((r) => r.json())
+      dedupedFetchJson<{ profiles?: PublicProfileCard[] }>('/api/student/public-profiles', { ttlMs: 30_000 })
         .then((d) => {
           const serverList: PublicProfileCard[] = Array.isArray(d?.profiles) ? d.profiles : [];
           const serverMap = new Map<string, PublicProfileCard>();
@@ -1511,15 +2140,20 @@ export default function App() {
           for (const fp of firestoreProfiles) {
             mergedMap.set(fp.ownerId, mergePublicProfileWithAuthority(fp, serverMap.get(fp.ownerId)));
           }
-          setPublicProfiles(Array.from(mergedMap.values()));
+          const list = Array.from(mergedMap.values());
+          setPublicProfiles(list);
+          if (list.length > 0) void writePublicCache('public_profiles', list.slice(0, 100));
         })
         .catch(() => {
           setPublicProfiles(firestoreProfiles);
+          if (firestoreProfiles.length > 0) {
+            void writePublicCache('public_profiles', firestoreProfiles.slice(0, 100));
+          }
         });
     };
 
     const unsub = onSnapshot(
-      query(collection(db, 'publicProfiles'), limit(300)),
+      query(collection(db, 'publicProfiles'), limit(120)),
       (snap) => {
         const firestoreProfiles: PublicProfileCard[] = snap.docs.map((d) => {
           const data = d.data();
@@ -1753,9 +2387,118 @@ export default function App() {
     []
   );
 
+  // Complete Google Sign-In redirect flow (direct OAuth2 or Firebase redirect)
+  useEffect(() => {
+    if (redirectCheckedRef.current) return;
+    redirectCheckedRef.current = true;
+    const handleSignedIn = (userObj: User) => {
+      setGoogleAuthExternalError(null);
+      notify('Signed in with Google.');
+      const hourBucket = new Date().toISOString().slice(0, 13);
+      void dispatchServerNotification({
+        recipientId: userObj.uid,
+        eventType: 'security_new_signin',
+        title: 'New account sign-in detected',
+        body: `Signed in via Google (${userObj.email || 'campus account'}).`,
+        targetType: 'settings',
+        priority: 'urgent',
+        idempotencyKey: `signin_${userObj.uid}_${hourBucket}`,
+      });
+    };
+
+    const handleRedirectErr = (err: unknown) => {
+      const formatted = formatGoogleAuthError(
+        err,
+        typeof window !== 'undefined' ? window.location.hostname : '',
+        isRunningInIframe()
+      );
+      setGoogleAuthExternalError(formatted);
+      setVerifyModalOpen(true);
+    };
+
+    consumePendingDirectGoogleRedirect()
+      .then((idToken) => {
+        if (!idToken) return false;
+        return signInWithCredential(auth, GoogleAuthProvider.credential(idToken)).then((cred) => {
+          handleSignedIn(cred.user);
+          return true;
+        });
+      })
+      .then((handled) => {
+        if (handled) return;
+        return getRedirectResult(auth).then((cred) => {
+          if (cred?.user) handleSignedIn(cred.user);
+        });
+      })
+      .catch(handleRedirectErr);
+  }, [dispatchServerNotification]);
+
   // Auth handlers
-  const handleGoogleSignIn = async () => {
-    const cred = await signInWithPopup(auth, googleProvider);
+  const handleGoogleSignIn = async (preferredMode: 'popup' | 'redirect' = 'popup') => {
+    setGoogleAuthExternalError(null);
+    const inIframe = isRunningInIframe();
+    const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+    let allowDirect = isDirectGoogleOAuthAvailable({
+      hostname,
+      proxyAuthEnabled: import.meta.env.VITE_FIREBASE_PROXY_AUTH as string | undefined,
+      oAuthClientId,
+    });
+    if (allowDirect && typeof window !== 'undefined') {
+      try {
+        if (window.sessionStorage.getItem('facepoi_use_proxy_auth') === 'false') {
+          allowDirect = false;
+        }
+      } catch {
+        // ignore storage failures
+      }
+    }
+
+    if (allowDirect) {
+      if (preferredMode === 'redirect' && !inIframe) {
+        startDirectGoogleOAuthRedirect(oAuthClientId);
+        return;
+      }
+      let idToken: string;
+      try {
+        idToken = await requestDirectGoogleIdTokenPopup(oAuthClientId);
+      } catch (err) {
+        if (shouldAutoFallbackToRedirect(err, inIframe)) {
+          startDirectGoogleOAuthRedirect(oAuthClientId);
+          return;
+        }
+        throw err;
+      }
+      const cred = await signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+      notify('Signed in with Google.');
+      const hourBucket = new Date().toISOString().slice(0, 13);
+      void dispatchServerNotification({
+        recipientId: cred.user.uid,
+        eventType: 'security_new_signin',
+        title: 'New account sign-in detected',
+        body: `Signed in via Google (${cred.user.email || 'campus account'}).`,
+        targetType: 'settings',
+        priority: 'urgent',
+        idempotencyKey: `signin_${cred.user.uid}_${hourBucket}`,
+      });
+      return;
+    }
+
+    if (preferredMode === 'redirect' && !inIframe) {
+      await signInWithRedirect(auth, googleProvider);
+      return;
+    }
+
+    let cred;
+    try {
+      cred = await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      if (shouldAutoFallbackToRedirect(err, inIframe)) {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      }
+      throw err;
+    }
+
     notify('Signed in with Google.');
     const hourBucket = new Date().toISOString().slice(0, 13);
     void dispatchServerNotification({
@@ -1773,35 +2516,155 @@ export default function App() {
     mode: 'signin' | 'signup',
     email: string,
     password: string,
-    fullName?: string
+    fullName?: string,
+    options?: {
+      rememberMe?: boolean;
+      universityId?: string;
+      faculty?: string;
+      department?: string;
+      level?: string;
+      matricNumber?: string;
+    }
   ) => {
+    const cleanEmail = email.trim();
+    const rememberMe = options?.rememberMe ?? true;
+    await applyAuthPersistence(rememberMe);
+
     if (mode === 'signup') {
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      if (fullName) await updateProfile(cred.user, { displayName: fullName });
-      await sendEmailVerification(cred.user);
-      notify('Account created! Please verify your email address before posting.');
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+      const displayName = (fullName || cleanEmail.split('@')[0] || 'Student').trim();
+      await updateProfile(cred.user, { displayName }).catch(() => {});
+
+      const uniId = options?.universityId || activeUniversity.id || 'uniben';
+      const uni = universities.find((u) => u.id === uniId) || activeUniversity;
+      const { privateDoc, publicDoc } = buildInitialUserDocPayloads(
+        {
+          ownerId: cred.user.uid,
+          email: cleanEmail,
+          fullName: displayName,
+          universityId: uniId,
+          universityShortName: uni.shortName,
+          faculty: options?.faculty,
+          department: options?.department,
+          level: options?.level || '100L',
+          matricNumber: options?.matricNumber,
+          verificationStatus: 'unverified',
+        },
+        serverTimestamp()
+      );
+      await setDoc(doc(db, 'users', cred.user.uid), privateDoc, { merge: false });
+      await setDoc(doc(db, 'publicProfiles', cred.user.uid), publicDoc, { merge: false });
+
+      try {
+        await handleSendVerificationEmail(cred.user);
+        notify('Account created! Check your inbox to verify your email address.');
+      } catch (verifyErr) {
+        notify(
+          verifyErr instanceof Error && verifyErr.message.includes('VITE_PUBLIC_APP_ORIGIN')
+            ? 'Account created! Verification email paused until VITE_PUBLIC_APP_ORIGIN is configured.'
+            : 'Account created! Use Resend link to send your verification email.'
+        );
+      }
+
       void dispatchServerNotification({
         recipientId: cred.user.uid,
         eventType: 'account_activity',
         title: 'Welcome to FACEPOI CAMPUS',
-        body: 'Verify your student profile and email address to unlock full campus features.',
+        body: 'Verify your email address and submit student details for identity verification.',
         targetType: 'profile',
         idempotencyKey: `welcome_${cred.user.uid}`,
       });
     } else {
-      const cred = await signInWithEmailAndPassword(auth, email, password);
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
       notify('Signed in successfully.');
       const hourBucket = new Date().toISOString().slice(0, 13);
       void dispatchServerNotification({
         recipientId: cred.user.uid,
         eventType: 'security_new_signin',
         title: 'New account sign-in detected',
-        body: `Email sign-in to FACEPOI CAMPUS (${cred.user.email || email}).`,
+        body: `Email sign-in to FACEPOI CAMPUS (${cred.user.email || cleanEmail}).`,
         targetType: 'settings',
         priority: 'urgent',
         idempotencyKey: `signin_${cred.user.uid}_${hourBucket}`,
       });
     }
+  };
+
+  const handleSendVerificationEmail = async (targetUser: User): Promise<void> => {
+    const envOrigin = import.meta.env.VITE_PUBLIC_APP_ORIGIN as string | undefined;
+    const continueUrl = buildEmailVerifyContinueUrl(envOrigin);
+    const prodOrigin = resolveProductionAppOrigin(envOrigin);
+    const handlerUrl = buildEmailActionHandlerUrl(envOrigin);
+    if (!continueUrl || !prodOrigin || !handlerUrl) {
+      throw new Error(MISSING_PRODUCTION_ORIGIN_ERROR);
+    }
+    try {
+      await sendEmailVerification(targetUser, {
+        url: continueUrl,
+        handleCodeInApp: false,
+      });
+    } catch (err) {
+      const formatted = formatEmailAuthError(err);
+      if (
+        formatted.code === 'auth/unauthorized-continue-uri' ||
+        formatted.code === 'auth/invalid-continue-uri' ||
+        formatted.code === 'auth/missing-continue-uri'
+      ) {
+        const host = new URL(prodOrigin).hostname;
+        throw new Error(
+          `Cannot send verification email because "${host}" is not authorized in Firebase Console → Authentication → Settings → Authorized domains. Add "${host}" and set the Email Verification template Action URL to ${handlerUrl}.`
+        );
+      }
+      throw err;
+    }
+  };
+
+  const handlePasswordReset = async (email: string): Promise<void> => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Enter a valid registered email address first.');
+    }
+    const envOrigin = import.meta.env.VITE_PUBLIC_APP_ORIGIN as string | undefined;
+    const continueUrl = buildPasswordResetContinueUrl(envOrigin);
+    const productionOrigin = resolveProductionAppOrigin(envOrigin);
+    const handlerUrl = buildEmailActionHandlerUrl(envOrigin);
+    if (!continueUrl || !productionOrigin || !handlerUrl) {
+      throw new Error(MISSING_PRODUCTION_ORIGIN_ERROR);
+    }
+    try {
+      // continueUrl is the return destination after reset; the clickable handler
+      // URL (<VITE_PUBLIC_APP_ORIGIN>/auth/action) must be set in Firebase Console Templates.
+      await sendPasswordResetEmail(auth, cleanEmail, {
+        url: continueUrl,
+        handleCodeInApp: false,
+      });
+      notify(`If an account exists for ${cleanEmail}, a password reset link has been sent.`);
+    } catch (err) {
+      const formatted = formatEmailAuthError(err);
+      if (
+        formatted.code === 'auth/unauthorized-continue-uri' ||
+        formatted.code === 'auth/invalid-continue-uri' ||
+        formatted.code === 'auth/missing-continue-uri'
+      ) {
+        const host = new URL(productionOrigin).hostname;
+        throw new Error(
+          `Cannot send password reset email because "${host}" is not authorized in Firebase Console → Authentication → Settings → Authorized domains. Add "${host}" and set the Password Reset template Action URL to ${handlerUrl}.`
+        );
+      }
+      throw err;
+    }
+  };
+
+  const handleLinkEmailPassword = async (password: string, emailOverride?: string) => {
+    const current = auth.currentUser;
+    if (!current) throw new Error('Sign in first to link an email password.');
+    const targetEmail = (emailOverride || current.email || '').trim();
+    if (!targetEmail) throw new Error('No email address found for your account.');
+    if (password.length < 6) throw new Error('Password must be at least 6 characters long.');
+    const cred = EmailAuthProvider.credential(targetEmail, password);
+    await linkWithCredential(current, cred);
+    await current.reload().catch(() => {});
+    notify('Email & Password login linked to your account.');
   };
 
   const handleSignOut = async () => {
@@ -1902,10 +2765,15 @@ export default function App() {
 
       const handle = (sub.email.split('@')[0] || 'student').replace(/[^a-zA-Z0-9_.]/g, '').slice(0, 32);
       const uni = universities.find((u) => u.id === sub.universityId) || activeUniversity;
-      await setDoc(doc(db, 'publicProfiles', user.uid), {
+      const pubRef = doc(db, 'publicProfiles', user.uid);
+      const pubSnap = await getDoc(pubRef).catch(() => null);
+      const isExistingFounder = pubSnap?.exists()
+        ? pubSnap.data().role === FOUNDER_OWNER_ROLE || pubSnap.data().isFounderOwner === true
+        : isFounderOwnerAccount(profile);
+      const publicVerificationPatch: Record<string, unknown> = {
         ownerId: user.uid,
         displayName: sub.fullName,
-        handle,
+        handle: pubSnap?.exists() ? pubSnap.data().handle || handle : handle,
         universityId: sub.universityId,
         universityShortName: uni.shortName,
         faculty: sub.faculty,
@@ -1914,9 +2782,19 @@ export default function App() {
         ...(sub.studentCategory ? { studentCategory: sub.studentCategory } : {}),
         ...(typeof sub.admissionYear === 'number' ? { admissionYear: sub.admissionYear } : {}),
         verificationStatus: sub.status,
-        bio: profile?.bio || '',
+        bio: pubSnap?.exists() ? (pubSnap.data().bio ?? profile?.bio ?? '') : (profile?.bio || ''),
+        ...(isExistingFounder ? {} : { matricNumber: sub.matricNumber }),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (pubSnap?.exists()) {
+        await updateDoc(pubRef, publicVerificationPatch);
+      } else {
+        await setDoc(pubRef, {
+          ...publicVerificationPatch,
+          role: 'student',
+          isFounderOwner: false,
+        });
+      }
 
       await addDoc(collection(db, 'verificationRequests'), {
         ownerId: user.uid,
@@ -2351,16 +3229,28 @@ export default function App() {
       repostsCount: 0,
     };
 
+    let postRefId: string;
     try {
       const postRef = await addDoc(collection(db, 'posts'), {
         ...baseDoc,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      generatedId = postRef.id;
-    } catch {
-      // Fallback to server store when email isn't verified or Firestore is offline
+      postRefId = postRef.id;
+    } catch (firestoreErr) {
+      // Optional server fallback only if API backend is reachable
+      const fallbackPost: CampusPost = { id: generatedId, ...baseDoc, createdAt: nowIso };
+      const srvRes = await fetch('/api/social/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fallbackPost),
+      }).catch(() => null);
+      if (!srvRes?.ok) {
+        throw new Error(formatSaveErrorMessage(firestoreErr, 'Could not publish post permanently.'));
+      }
+      postRefId = generatedId;
     }
+    generatedId = postRefId;
 
     const savedPost: CampusPost = {
       id: generatedId,
@@ -2369,7 +3259,7 @@ export default function App() {
     };
     setPosts((prev) => [savedPost, ...prev.filter((p) => p.id !== savedPost.id)]);
 
-    await fetch('/api/social/posts', {
+    void fetch('/api/social/posts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(savedPost),
@@ -2436,11 +3326,18 @@ export default function App() {
 
     try {
       await setDoc(doc(db, 'posts', postId), { ...patch, updatedAt: serverTimestamp() }, { merge: true });
-    } catch {
-      // fallback via server social API
+    } catch (firestoreErr) {
+      const srvRes = await fetch(`/api/social/posts/${encodeURIComponent(postId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: user.uid, isAdmin, ...patch }),
+      }).catch(() => null);
+      if (!srvRes?.ok) {
+        throw new Error(formatSaveErrorMessage(firestoreErr, 'Could not update post permanently.'));
+      }
     }
 
-    await fetch(`/api/social/posts/${encodeURIComponent(postId)}`, {
+    void fetch(`/api/social/posts/${encodeURIComponent(postId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uid: user.uid, isAdmin, ...patch }),
@@ -2525,6 +3422,7 @@ export default function App() {
   const handleToggleLike = async (post: CampusPost) => {
     if (!user) return;
     const liked = post.likedBy.includes(user.uid);
+    const prevPosts = posts;
     setPosts((prev) =>
       prev.map((p) =>
         p.id === post.id
@@ -2542,10 +3440,19 @@ export default function App() {
         likesCount: increment(liked ? -1 : 1),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // fallback
+    } catch (err) {
+      const srv = await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: user.uid, action: 'like' }),
+      }).catch(() => null);
+      if (!srv?.ok) {
+        setPosts(prevPosts);
+        notify(formatSaveErrorMessage(err, 'Could not save like.'));
+        return;
+      }
     }
-    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+    void fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uid: user.uid, action: 'like' }),
@@ -2570,6 +3477,7 @@ export default function App() {
   const handleToggleRepost = async (post: CampusPost) => {
     if (!user) return;
     const reposted = post.repostedBy.includes(user.uid);
+    const prevPosts = posts;
     setPosts((prev) =>
       prev.map((p) =>
         p.id === post.id
@@ -2587,10 +3495,19 @@ export default function App() {
         repostsCount: increment(reposted ? -1 : 1),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // fallback
+    } catch (err) {
+      const srv = await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: user.uid, action: 'repost' }),
+      }).catch(() => null);
+      if (!srv?.ok) {
+        setPosts(prevPosts);
+        notify(formatSaveErrorMessage(err, 'Could not save share.'));
+        return;
+      }
     }
-    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+    void fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uid: user.uid, action: 'repost' }),
@@ -2615,6 +3532,7 @@ export default function App() {
   const handleToggleBookmark = async (post: CampusPost) => {
     if (!user) return;
     const saved = post.bookmarkedBy.includes(user.uid);
+    const prevPosts = posts;
     setPosts((prev) =>
       prev.map((p) =>
         p.id === post.id
@@ -2632,10 +3550,19 @@ export default function App() {
         bookmarkedBy: saved ? arrayRemove(user.uid) : arrayUnion(user.uid),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // fallback
+    } catch (err) {
+      const srv = await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: user.uid, action: 'bookmark' }),
+      }).catch(() => null);
+      if (!srv?.ok) {
+        setPosts(prevPosts);
+        notify(formatSaveErrorMessage(err, 'Could not update bookmark.'));
+        return;
+      }
     }
-    await fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
+    void fetch(`/api/social/posts/${encodeURIComponent(post.id)}/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uid: user.uid, action: 'bookmark' }),
@@ -2819,8 +3746,21 @@ export default function App() {
         expiresAt: expiresTs,
       });
       storyId = ref.id;
-    } catch {
-      // fallback via server social store
+    } catch (firestoreErr) {
+      const fallbackStory: CampusStory = {
+        id: storyId,
+        ...docPayload,
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: expiresDate.toISOString(),
+      };
+      const srv = await fetch('/api/social/stories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fallbackStory),
+      }).catch(() => null);
+      if (!srv?.ok) {
+        throw new Error(formatSaveErrorMessage(firestoreErr, 'Could not publish story permanently.'));
+      }
     }
 
     const newStory: CampusStory = {
@@ -2831,7 +3771,7 @@ export default function App() {
     };
     setStories((prev) => [newStory, ...prev.filter((s) => s.id !== newStory.id)]);
 
-    await fetch('/api/social/stories', {
+    void fetch('/api/social/stories', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newStory),
@@ -3122,7 +4062,7 @@ export default function App() {
     if (existing) {
       return existing.id;
     }
-    let threadId = `dm_${[user.uid, targetUser.ownerId].sort().join('_')}`;
+    const threadId = `dm_${[user.uid, targetUser.ownerId].sort().join('_')}`;
     const baseThread = {
       participantIds: [user.uid, targetUser.ownerId],
       title: targetUser.displayName,
@@ -3132,14 +4072,13 @@ export default function App() {
       lastMessage: 'Direct conversation started',
     };
     try {
-      const ref = await addDoc(collection(db, 'threads'), {
+      await setDoc(doc(db, 'threads', threadId), {
         ...baseThread,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      threadId = ref.id;
     } catch {
-      // server store fallback
+      // already exists in Firestore or server store fallback
     }
     const newThread: ChatThread = {
       id: threadId,
@@ -3191,55 +4130,147 @@ export default function App() {
       ...(updated.matricNumber !== undefined ? { matricNumber: updated.matricNumber } : {}),
     };
 
-    const idToken = await user.getIdToken().catch(() => null);
-    const srvRes = await fetch(`/api/student/profile/${encodeURIComponent(user.uid)}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-      },
-      body: JSON.stringify(patchPayload),
-    });
-    const srvData = await srvRes.json().catch(() => null);
-    if (!srvRes.ok || !srvData?.ok) {
-      throw new Error(srvData?.error || 'Could not save profile changes.');
-    }
+    // 1. Save authoritatively to Firestore first (works directly on Cloudflare Workers & everywhere)
+    const userRef = doc(db, 'users', user.uid);
+    const pubRef = doc(db, 'publicProfiles', user.uid);
+    const [existingUserSnap, existingPubSnap] = await Promise.all([
+      getDoc(userRef).catch(() => null),
+      getDoc(pubRef).catch(() => null),
+    ]);
 
-    const savedProfile: StudentProfile | null = srvData.profile || null;
-    if (savedProfile) {
-      setProfile(savedProfile);
-    }
+    const isFounder =
+      isFounderOwnerAccount(profile) ||
+      (existingUserSnap?.exists() &&
+        (existingUserSnap.data().role === FOUNDER_OWNER_ROLE ||
+          existingUserSnap.data().isFounderOwner === true));
 
-    // Best-effort Firestore merge (never expose founder matricNumber in publicProfiles)
-    const isFounder = isFounderOwnerAccount(savedProfile || profile);
     const publicPatchPayload = { ...patchPayload };
     if (isFounder) {
       delete publicPatchPayload.matricNumber;
     }
+
     try {
-      await setDoc(
-        doc(db, 'users', user.uid),
-        {
-          ownerId: user.uid,
-          email: user.email || '',
+      if (existingUserSnap?.exists()) {
+        const cleanPrivateUpdate: Record<string, unknown> = {
           ...patchPayload,
           updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      await setDoc(
-        doc(db, 'publicProfiles', user.uid),
-        {
-          ownerId: user.uid,
+        };
+        await updateDoc(userRef, cleanPrivateUpdate);
+      } else {
+        const uni = universities.find((u) => u.id === (profile?.universityId || activeUniversity.id)) || activeUniversity;
+        const { privateDoc } = buildInitialUserDocPayloads(
+          {
+            ownerId: user.uid,
+            email: user.email || '',
+            fullName: updated.fullName,
+            universityId: profile?.universityId || uni.id,
+            universityShortName: uni.shortName,
+            faculty: updated.faculty ?? profile?.faculty,
+            department: updated.department ?? profile?.department,
+            level: updated.level ?? profile?.level,
+            matricNumber: updated.matricNumber ?? profile?.matricNumber,
+            bio: updated.bio ?? profile?.bio,
+            avatarDataUrl: updated.avatarDataUrl ?? profile?.avatarDataUrl,
+            avatarUrl: updated.avatarUrl ?? profile?.avatarUrl,
+            coverDataUrl: updated.coverDataUrl ?? profile?.coverDataUrl,
+            coverUrl: updated.coverUrl ?? profile?.coverUrl,
+            age: updated.age ?? profile?.age,
+            birthYear: updated.birthYear ?? profile?.birthYear,
+            birthDate: updated.birthDate ?? profile?.birthDate,
+            verificationStatus:
+              profile?.verificationStatus === 'pending' ||
+              profile?.verificationStatus === 'manual_review' ||
+              profile?.verificationStatus === 'source_unavailable'
+                ? profile.verificationStatus
+                : 'unverified',
+          },
+          serverTimestamp()
+        );
+        await setDoc(userRef, privateDoc, { merge: false });
+      }
+
+      if (existingPubSnap?.exists()) {
+        await updateDoc(pubRef, {
           displayName: updated.fullName,
           ...publicPatchPayload,
           updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    } catch {
-      // Server student store already saved authoritatively
+        });
+      } else {
+        const uni = universities.find((u) => u.id === (profile?.universityId || activeUniversity.id)) || activeUniversity;
+        const { publicDoc } = buildInitialUserDocPayloads(
+          {
+            ownerId: user.uid,
+            email: user.email || '',
+            fullName: updated.fullName,
+            universityId: profile?.universityId || uni.id,
+            universityShortName: uni.shortName,
+            faculty: updated.faculty ?? profile?.faculty,
+            department: updated.department ?? profile?.department,
+            level: updated.level ?? profile?.level,
+            matricNumber: isFounder ? undefined : (updated.matricNumber ?? profile?.matricNumber),
+            bio: updated.bio ?? profile?.bio,
+            avatarDataUrl: updated.avatarDataUrl ?? profile?.avatarDataUrl,
+            avatarUrl: updated.avatarUrl ?? profile?.avatarUrl,
+            coverDataUrl: updated.coverDataUrl ?? profile?.coverDataUrl,
+            coverUrl: updated.coverUrl ?? profile?.coverUrl,
+            age: updated.age ?? profile?.age,
+            birthYear: updated.birthYear ?? profile?.birthYear,
+            birthDate: updated.birthDate ?? profile?.birthDate,
+            verificationStatus:
+              profile?.verificationStatus === 'pending' ||
+              profile?.verificationStatus === 'manual_review' ||
+              profile?.verificationStatus === 'source_unavailable'
+                ? profile.verificationStatus
+                : 'unverified',
+          },
+          serverTimestamp()
+        );
+        await setDoc(pubRef, publicDoc, { merge: false });
+      }
+    } catch (firestoreErr) {
+      throw new Error(formatSaveErrorMessage(firestoreErr, 'Could not save profile changes to database.'));
     }
+
+    // 2. Update local state after confirmed Firestore save
+    const savedProfile: StudentProfile = {
+      ...(profile || {
+        ownerId: user.uid,
+        fullName: updated.fullName,
+        handle: (user.email || 'student').split('@')[0].replace(/[^a-zA-Z0-9_.]/g, ''),
+        email: user.email || '',
+        universityId: activeUniversity.id,
+        faculty: '',
+        department: '',
+        level: '100L',
+        verificationStatus: 'unverified',
+        role: 'student',
+        bio: '',
+        joinedDate: new Date().toISOString(),
+      }),
+      ...patchPayload,
+      fullName: updated.fullName,
+      ...(isFounder
+        ? {
+            role: FOUNDER_OWNER_ROLE,
+            isFounderOwner: true,
+            founderBadgeLabel: 'FOUNDER & OWNER' as const,
+          }
+        : {}),
+    };
+    setProfile(savedProfile);
+
+    // 3. Best-effort secondary sync to Express API if configured (non-blocking for Cloudflare Workers)
+    void (async () => {
+      const idToken = await user.getIdToken().catch(() => null);
+      await fetch(`/api/student/profile/${encodeURIComponent(user.uid)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify(patchPayload),
+      }).catch(() => {});
+    })();
 
     // Update local directory immediately (preserving founder badge & privacy)
     setPublicProfiles((prev) =>
@@ -3331,9 +4362,12 @@ export default function App() {
       createdAt: new Date().toISOString(),
     };
 
+    let firestoreSaved = false;
+    let lastSendErr: unknown = null;
     try {
+      const { id: _localId, ...firestoreMsg } = msgPayload;
       const msgRef = await addDoc(collection(db, 'threads', threadId, 'messages'), {
-        ...msgPayload,
+        ...firestoreMsg,
         createdAt: serverTimestamp(),
       });
       msgId = msgRef.id;
@@ -3342,32 +4376,51 @@ export default function App() {
         lastMessage: body.slice(0, 120),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // server store delivers reliably
+      firestoreSaved = true;
+    } catch (err) {
+      lastSendErr = err;
     }
 
     const thread = threads.find((t) => t.id === threadId);
-    // Ensure thread exists on server before posting message
-    if (thread) {
-      await fetch('/api/social/threads', {
+    let srvRes: { thread?: ChatThread } | null = null;
+    if (!firestoreSaved) {
+      if (thread) {
+        await fetch('/api/social/threads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...thread, messages: undefined }),
+        }).catch(() => {});
+      }
+      const res = await fetch(`/api/social/threads/${encodeURIComponent(threadId)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...thread, messages: undefined }),
-      }).catch(() => {});
+        body: JSON.stringify(msgPayload),
+      }).catch(() => null);
+      if (!res?.ok) {
+        throw new Error(formatSaveErrorMessage(lastSendErr, 'Message could not be sent permanently.'));
+      }
+      srvRes = await res.json().catch(() => null);
+    } else {
+      void (async () => {
+        if (thread) {
+          await fetch('/api/social/threads', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...thread, messages: undefined }),
+          }).catch(() => {});
+        }
+        await fetch(`/api/social/threads/${encodeURIComponent(threadId)}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msgPayload),
+        }).catch(() => {});
+      })();
     }
-
-    const srvRes = await fetch(`/api/social/threads/${encodeURIComponent(threadId)}/messages`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(msgPayload),
-    })
-      .then((r) => r.json())
-      .catch(() => null);
 
     setThreads((prev) =>
       prev.map((t) => {
         if (t.id !== threadId) return t;
-        if (srvRes?.thread) return srvRes.thread;
+        if (srvRes?.thread) return applyThreadTombstones(srvRes.thread as ChatThread, user.uid, t.messages || []);
         return {
           ...t,
           lastMessage: body.slice(0, 120),
@@ -3450,106 +4503,164 @@ export default function App() {
     threadId: string,
     messageId: string,
     scope: 'me' | 'everyone'
-  ) => {
-    if (!user) return;
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!user) return { ok: false, error: 'You must be signed in to delete messages.' };
 
-    // Snapshot previous threads state for safe rollback on failure
-    const prevThreads = threads;
+    const localThread = threads.find((t) => t.id === threadId);
+    const localMsg = localThread?.messages.find((m) => m.id === messageId);
+    const isLastMessage = Boolean(
+      localThread &&
+        localThread.messages.length > 0 &&
+        localThread.messages[localThread.messages.length - 1]?.id === messageId
+    );
 
-    // 1. Immediate optimistic UI update
+    if (scope === 'everyone' && localMsg && localMsg.senderId !== user.uid) {
+      const errMsg = 'Only the original sender can delete this message for everyone.';
+      notify(errMsg);
+      return { ok: false, error: errMsg };
+    }
+
+    // 1. Authoritative Firestore deletion FIRST (primary persistent DB, works on Cloudflare Workers & all devices)
+    let firestoreConfirmed = false;
+    let firestoreError: unknown = null;
+    try {
+      if (scope === 'everyone') {
+        await updateDoc(doc(db, 'threads', threadId, 'messages', messageId), {
+          body: DELETED_MESSAGE_PLACEHOLDER,
+          isEdited: false,
+          editedAt: deleteField(),
+          mediaDataUrl: deleteField(),
+          mediaUrl: deleteField(),
+          mediaType: deleteField(),
+          fileName: deleteField(),
+          mimeType: deleteField(),
+          durationSec: deleteField(),
+          replyTo: deleteField(),
+          forwardedFrom: deleteField(),
+          reactions: deleteField(),
+          pinnedBy: deleteField(),
+          deletedForEveryone: true,
+          deletedAt: serverTimestamp(),
+          deletedBy: user.uid,
+        });
+        await updateDoc(doc(db, 'threads', threadId), {
+          pinnedMessageIds: arrayRemove(messageId),
+          ...(isLastMessage ? { lastMessage: DELETED_MESSAGE_PLACEHOLDER } : {}),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      } else {
+        await updateDoc(doc(db, 'threads', threadId, 'messages', messageId), {
+          deletedFor: arrayUnion(user.uid),
+        });
+      }
+      firestoreConfirmed = true;
+    } catch (fsErr) {
+      firestoreError = fsErr;
+    }
+
+    // 2. Sync to Express API (for attachment cleanup, notification redaction, WS broadcast) OR use as
+    // authoritative fallback when the thread/message only lives in the legacy Express store or Firestore is offline.
+    let serverData: any = null;
+    let expressConfirmed = false;
+    const idToken = await user.getIdToken().catch(() => null);
+    const deleteUrl = `/api/social/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(
+      messageId
+    )}?uid=${encodeURIComponent(user.uid)}&scope=${scope}`;
+    const deleteHeaders = {
+      'Content-Type': 'application/json',
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    };
+
+    if (firestoreConfirmed) {
+      try {
+        serverData = await apiFetch(deleteUrl, { method: 'DELETE', headers: deleteHeaders });
+      } catch {
+        // Firestore already confirmed and persisted the deletion.
+        // Ignore 404/503 from secondary Express store (e.g., missing social-store.json or Workers deploy).
+      }
+    } else {
+      try {
+        serverData = await apiFetch(deleteUrl, { method: 'DELETE', headers: deleteHeaders });
+        expressConfirmed = true;
+      } catch (apiErr: any) {
+        const fsCode = String((firestoreError as { code?: string })?.code || '').toLowerCase();
+        const apiMessage = apiErr instanceof Error ? apiErr.message : '';
+        const errorMsg =
+          fsCode === 'permission-denied'
+            ? 'You do not have permission to delete this message. Confirm your email is verified and you are a participant.'
+            : apiMessage && !/conversation thread not found/i.test(apiMessage)
+              ? apiMessage
+              : formatSaveErrorMessage(firestoreError || apiErr, 'Message deletion failed. Please try again.');
+        notify(errorMsg);
+        return { ok: false, error: errorMsg };
+      }
+    }
+
+    if (!firestoreConfirmed && !expressConfirmed) {
+      const errorMsg = 'Message deletion could not be confirmed by the database. Please try again.';
+      notify(errorMsg);
+      return { ok: false, error: errorMsg };
+    }
+
+    // 3. Database confirmed — record persistent local tombstone for "delete for me"
+    if (scope === 'me') {
+      recordDeletedTombstones(user.uid, threadId, [messageId]);
+    }
+
+    // 4. Apply confirmed deletion to React state immediately
     setThreads((prev) =>
       prev.map((t) => {
         if (t.id !== threadId) return t;
+        if (expressConfirmed && serverData?.thread) {
+          return applyThreadTombstones(serverData.thread as ChatThread, user.uid, []);
+        }
+        const tombstones = deletedMsgTombstonesRef.current[threadId];
         const updatedMsgs = t.messages
           .map((m) => {
             if (m.id !== messageId) return m;
             if (scope === 'everyone') {
-              return {
-                ...m,
-                body: 'This message was deleted',
-                mediaDataUrl: undefined,
-                mediaUrl: undefined,
-                fileName: undefined,
-                mimeType: undefined,
-                durationSec: undefined,
-                deletedForEveryone: true,
-              };
+              return redactDeletedMessage(
+                m,
+                serverData?.message?.deletedAt || new Date().toISOString(),
+                user.uid
+              );
             }
             return {
               ...m,
               deletedFor: Array.from(new Set([...(m.deletedFor || []), user.uid])),
             };
           })
-          .filter((m) => !m.deletedFor?.includes(user.uid));
+          .filter((m) => !isMessageDeletedForUser(m, user.uid, tombstones));
 
+        const pinnedMessageIds = (t.pinnedMessageIds || []).filter((pid) => {
+          if (scope === 'everyone' && pid === messageId) return false;
+          if (scope === 'me' && pid === messageId) return false;
+          return true;
+        });
         const lastM = updatedMsgs[updatedMsgs.length - 1];
         return {
           ...t,
           messages: updatedMsgs,
+          pinnedMessageIds,
           lastMessage: lastM
             ? lastM.deletedForEveryone
-              ? 'This message was deleted'
+              ? DELETED_MESSAGE_PLACEHOLDER
               : lastM.body.slice(0, 140)
             : 'No messages yet',
         };
       })
     );
 
-    let backendSuccess = false;
-    try {
-      const idToken = await user.getIdToken().catch(() => null);
-      const res = await fetch(
-        `/api/social/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(
-          messageId
-        )}?uid=${encodeURIComponent(user.uid)}&scope=${scope}`,
-        {
-          method: 'DELETE',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-          },
-        }
-      );
-      if (res.ok) {
-        backendSuccess = true;
-      } else {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || `Server deletion failed (${res.status})`);
-      }
-    } catch (apiErr: any) {
-      console.warn('Backend message deletion error:', apiErr);
-    }
-
-    let firestoreSuccess = false;
-    try {
-      if (scope === 'everyone') {
-        await updateDoc(doc(db, 'threads', threadId, 'messages', messageId), {
-          body: 'This message was deleted',
-          mediaDataUrl: '',
-          mediaUrl: '',
-          fileName: '',
-          mimeType: '',
-          durationSec: 0,
-          deletedForEveryone: true,
-        });
-      } else {
-        await updateDoc(doc(db, 'threads', threadId, 'messages', messageId), {
-          deletedFor: arrayUnion(user.uid),
-        });
-      }
-      firestoreSuccess = true;
-    } catch (fsErr) {
-      console.warn('Firestore message deletion note:', fsErr);
-    }
-
-    if (!backendSuccess && !firestoreSuccess) {
-      // Both stores failed: rollback optimistic state
-      setThreads(prevThreads);
-      notify('Message deletion failed. Please check connection and try again.');
-      return;
-    }
-
-    notify(scope === 'everyone' ? 'Message deleted for everyone.' : 'Message deleted for you.');
+    const cleanupNote =
+      scope === 'everyone' && serverData?.attachmentCleanup === 'deleted'
+        ? ' Attachment removed.'
+        : '';
+    notify(
+      scope === 'everyone'
+        ? `Message deleted for everyone.${cleanupNote}`
+        : 'Message deleted for you.'
+    );
+    return { ok: true };
   };
 
   const handleReactMessage = async (threadId: string, messageId: string, emoji: string) => {
@@ -3595,7 +4706,11 @@ export default function App() {
       .then((r) => r.json())
       .catch(() => null);
     if (res?.thread) {
-      setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread : t)));
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId ? applyThreadTombstones(res.thread as ChatThread, user.uid, t.messages || []) : t
+        )
+      );
     }
   };
 
@@ -3612,7 +4727,11 @@ export default function App() {
       .then((r) => r.json())
       .catch(() => null);
     if (res?.thread) {
-      setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread : t)));
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId ? applyThreadTombstones(res.thread as ChatThread, user.uid, t.messages || []) : t
+        )
+      );
     }
     if (typeof patch.mute === 'boolean') {
       void handleToggleMuteThread(threadId);
@@ -3620,17 +4739,25 @@ export default function App() {
     if (typeof patch.block === 'boolean') {
       const thr = threads.find((t) => t.id === threadId);
       const otherIds = (thr?.participantIds || []).filter((pid) => pid !== user.uid);
-      const token = await user.getIdToken().catch(() => null);
-      if (token && otherIds.length > 0) {
+      if (otherIds.length > 0) {
+        const nextBlockedSet = new Set(presencePrivacy.blockedUserIds || []);
         for (const targetUserId of otherIds) {
-          void fetch('/api/presence/block', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ targetUserId, blocked: patch.block }),
-          }).catch(() => {});
+          if (patch.block) nextBlockedSet.add(targetUserId);
+          else nextBlockedSet.delete(targetUserId);
+        }
+        await handleUpdatePresencePrivacy({ blockedUserIds: Array.from(nextBlockedSet) });
+        const token = await user.getIdToken().catch(() => null);
+        if (token) {
+          for (const targetUserId of otherIds) {
+            void fetch('/api/presence/block', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ targetUserId, blocked: patch.block }),
+            }).catch(() => {});
+          }
         }
       }
     }
@@ -3662,21 +4789,39 @@ export default function App() {
 
   // Admin actions
   const handleUpdatePresencePrivacy = async (patch: Partial<PresencePrivacySettings>) => {
-    setPresencePrivacy((prev) => ({ ...prev, ...patch }));
-    const token = await user?.getIdToken().catch(() => null);
-    if (!token) return;
-    const res = await fetch('/api/presence/privacy', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const d = await res.json();
-      if (d?.privacy) setPresencePrivacy(d.privacy as PresencePrivacySettings);
+    if (!user?.uid) throw new Error('Sign in required.');
+    const nextPrivacy: PresencePrivacySettings = {
+      ...presencePrivacy,
+      ...patch,
+      blockedUserIds: Array.isArray(patch.blockedUserIds)
+        ? patch.blockedUserIds.slice(0, 500)
+        : (presencePrivacy.blockedUserIds || []).slice(0, 500),
+    };
+    try {
+      await setDoc(doc(db, 'presencePrivacy', user.uid), {
+        ownerId: user.uid,
+        activeStatusEnabled: Boolean(nextPrivacy.activeStatusEnabled),
+        onlineVisibility: nextPrivacy.onlineVisibility,
+        lastActiveVisibility: nextPrivacy.lastActiveVisibility,
+        blockedUserIds: nextPrivacy.blockedUserIds,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      throw new Error(formatSaveErrorMessage(err, 'Could not save privacy settings.'));
     }
+    setPresencePrivacy(nextPrivacy);
+    void (async () => {
+      const token = await user.getIdToken().catch(() => null);
+      if (!token) return;
+      await fetch('/api/presence/privacy', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(patch),
+      }).catch(() => {});
+    })();
   };
 
   const handleReviewVerification = async (
@@ -3689,40 +4834,9 @@ export default function App() {
     const nextDepartment = correction?.department?.trim() || req.department;
     const assignmentChanged = nextFaculty !== req.faculty || nextDepartment !== req.department;
 
-    // 1. Persist server-side FIRST (updates profiles, publicProfiles, notifications & broadcasts WS update)
-    const token = await getAdminToken().catch(() => null);
-    if (token) {
-      const srvRes = await fetch('/api/admin/verification/review', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          requestId: req.id,
-          ownerId: req.ownerId,
-          decision,
-          note,
-          ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
-        }),
-      });
-      if (srvRes.ok) {
-        setVerificationQueue((prev) =>
-          prev.map((item) =>
-            item.id === req.id
-              ? {
-                  ...item,
-                  status: decision,
-                  reviewNote: note,
-                  ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
-                }
-              : item
-          )
-        );
-      }
-    }
-
-    // 2. Best-effort sync to Firestore
+    // 1. Update Firestore authoritatively first (works on Cloudflare Workers without API_ORIGIN)
+    let firestoreUpdated = false;
+    let lastReviewErr: unknown = null;
     try {
       await updateDoc(doc(db, 'verificationRequests', req.id), {
         status: decision,
@@ -3740,9 +4854,47 @@ export default function App() {
         ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // Server store + live WS/SSE notification already updated
+      firestoreUpdated = true;
+    } catch (err) {
+      lastReviewErr = err;
     }
+
+    // 2. Sync secondary server API (required only as fallback if Firestore update failed)
+    const token = await getAdminToken().catch(() => null);
+    if (token) {
+      const srvRes = await fetch('/api/admin/verification/review', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          requestId: req.id,
+          ownerId: req.ownerId,
+          decision,
+          note,
+          ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
+        }),
+      }).catch(() => null);
+      if (!firestoreUpdated && !srvRes?.ok) {
+        throw new Error(formatSaveErrorMessage(lastReviewErr, 'Could not save verification decision.'));
+      }
+    } else if (!firestoreUpdated) {
+      throw new Error(formatSaveErrorMessage(lastReviewErr, 'Could not save verification decision.'));
+    }
+
+    setVerificationQueue((prev) =>
+      prev.map((item) =>
+        item.id === req.id
+          ? {
+              ...item,
+              status: decision,
+              reviewNote: note,
+              ...(assignmentChanged ? { faculty: nextFaculty, department: nextDepartment } : {}),
+            }
+          : item
+      )
+    );
 
     const bodyMsg = assignmentChanged
       ? `${note} Updated assignment: ${nextFaculty} / ${nextDepartment}.`
@@ -3873,16 +5025,63 @@ export default function App() {
   };
 
   const handleUpdateNotificationPreferences = async (patch: Partial<NotificationPreferences>) => {
-    if (!user?.uid) return;
-    const res = await fetch(`/api/notifications/preferences/${encodeURIComponent(user.uid)}`, {
+    if (!user?.uid) throw new Error('Sign in required.');
+    const mergedPrefs: NotificationPreferences = {
+      ...(notificationPreferences || {
+        userId: user.uid,
+        messages: true,
+        messageReactions: true,
+        messageMentions: true,
+        likes: true,
+        comments: true,
+        replies: true,
+        shares: true,
+        followers: true,
+        followRequests: true,
+        mentions: true,
+        tags: true,
+        campusAnnouncements: true,
+        academicAnnouncements: true,
+        campusEvents: true,
+        aiAlerts: true,
+        securityAlerts: true,
+        inAppPopups: true,
+        pushNotifications: true,
+        emailNotifications: true,
+        soundEnabled: true,
+        vibrationEnabled: true,
+        quietHoursEnabled: false,
+        quietHoursStart: '22:00',
+        quietHoursEnd: '07:00',
+        messagePreview: 'full',
+        mutedThreadIds: [],
+        mutedUserIds: [],
+        updatedAt: new Date().toISOString(),
+      }),
+      ...patch,
+      userId: user.uid,
+      emailNotifications:
+        typeof patch.emailNotifications === 'boolean'
+          ? patch.emailNotifications
+          : (notificationPreferences?.emailNotifications ?? true),
+      securityAlerts: true,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await setDoc(doc(db, 'notificationPreferences', user.uid), {
+        ownerId: user.uid,
+        prefs: mergedPrefs,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      throw new Error(formatSaveErrorMessage(err, 'Could not save notification preferences.'));
+    }
+    setNotificationPreferences(mergedPrefs);
+    void fetch(`/api/notifications/preferences/${encodeURIComponent(user.uid)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
-    });
-    const data = await res.json();
-    if (data?.preferences) {
-      setNotificationPreferences(data.preferences);
-    }
+    }).catch(() => {});
   };
 
   const handleToggleMuteThread = async (threadId: string) => {
@@ -4003,6 +5202,7 @@ export default function App() {
     { id: 'events', label: 'Events & News', icon: Calendar },
     { id: 'messages', label: 'Messages', icon: MessageSquare },
     { id: 'ai', label: 'FACEPOI Campus AI', icon: Sparkles },
+    { id: 'monetisation', label: 'Monetisation Hub', icon: Briefcase },
     { id: 'settings', label: 'Account Settings', icon: UserCog },
     { id: 'notifications', label: 'Notifications', icon: Bell },
     ...(isAdmin
@@ -4026,6 +5226,41 @@ export default function App() {
     setMobileSearchOpen(false);
     setSearchQuery('');
   };
+
+  if (authAction) {
+    return (
+      <ErrorBoundary>
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#F0F2F5] dark:bg-[#0B1220] flex items-center justify-center p-6">
+              <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#141C2B] border border-slate-200 dark:border-slate-800 p-8 text-center shadow-lg">
+                <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
+                  Loading FACEPOI CAMPUS account recovery…
+                </p>
+              </div>
+            </div>
+          }
+        >
+          <ResetPasswordPage
+            action={authAction}
+            onRequestResetEmail={handlePasswordReset}
+            onGoToSignIn={(email) => {
+              setAuthAction(null);
+              clearResetLinkParams(true);
+              setActiveNav('home');
+              setAuthModalPreset({ tab: 'email', emailMode: 'signin', email });
+              setVerifyModalOpen(true);
+            }}
+            onGoHome={() => {
+              setAuthAction(null);
+              clearResetLinkParams(true);
+              setActiveNav('home');
+            }}
+          />
+        </Suspense>
+      </ErrorBoundary>
+    );
+  }
 
   return (
     <ErrorBoundary>
@@ -4457,6 +5692,8 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
+                  onMouseEnter={() => preloadNavSection(item.id)}
+                  onFocus={() => preloadNavSection(item.id)}
                   onClick={() => {
                     if (item.id === 'create') {
                       setEditingPost(null);
@@ -4539,6 +5776,7 @@ export default function App() {
                     : 'px-3 sm:px-4 py-4 pb-20 lg:pb-8 max-w-5xl'
             }`}
           >
+            <Suspense fallback={activeNav === 'messages' ? <MessagesSkeleton /> : <TabViewSkeleton />}>
             {activeNav === 'home' && (
               <FeedView
                 activeUniversity={activeUniversity}
@@ -4550,6 +5788,11 @@ export default function App() {
                 scope={feedScope}
                 onScopeChange={setFeedScope}
                 lowBandwidth={lowBandwidth}
+                feedLoading={feedLoading}
+                isRefreshing={feedRefreshing}
+                hasMorePosts={hasMorePosts}
+                loadingMorePosts={loadingMorePosts}
+                onLoadMorePosts={loadMorePosts}
                 authUid={user?.uid || null}
                 profile={profile}
                 isAdmin={isAdmin}
@@ -4657,6 +5900,7 @@ export default function App() {
                     { id: 'marketplace' as NavSection, label: 'Marketplace & Housing', desc: 'Items, hostels & services', icon: ShoppingBag },
                     { id: 'events' as NavSection, label: 'Events & News', desc: 'Scholarships & lost/found', icon: Calendar },
                     { id: 'ai' as NavSection, label: 'FACEPOI Campus AI', desc: 'Your intelligent university assistant.', icon: Sparkles },
+                    { id: 'monetisation' as NavSection, label: 'Monetisation Hub', desc: '20 channels, ads & plans', icon: Briefcase },
                     ...(isAdmin
                       ? [
                           { id: 'resources' as NavSection, label: 'Resource Manager', desc: '24 categories · up to 400 each', icon: Cpu },
@@ -4819,6 +6063,9 @@ export default function App() {
                 }
                 mutedThreadIds={notificationPreferences?.mutedThreadIds || []}
                 onToggleMuteThread={handleToggleMuteThread}
+                hasOlderMessages={Boolean(resolvedThreadId && hasOlderMessagesByThread[resolvedThreadId])}
+                loadingOlderMessages={loadingOlderMessages}
+                onLoadOlderMessages={handleLoadOlderMessages}
               />
             )}
 
@@ -4859,6 +6106,28 @@ export default function App() {
                 initialTab={settingsInitialTab}
                 presencePrivacy={presencePrivacy}
                 onUpdatePresencePrivacy={handleUpdatePresencePrivacy}
+                authEmail={user?.email || null}
+                emailVerified={Boolean(user?.emailVerified)}
+                authProviders={user?.providerData?.map((p) => p.providerId) || []}
+                onResendVerificationEmail={
+                  user
+                    ? async () => {
+                        await handleSendVerificationEmail(user);
+                        notify(`Verification email sent to ${user.email}`);
+                      }
+                    : undefined
+                }
+                onReloadUser={
+                  user
+                    ? async () => {
+                        await user.reload();
+                        notify('Account status refreshed.');
+                      }
+                    : undefined
+                }
+                onLinkEmailPassword={user ? handleLinkEmailPassword : undefined}
+                onPasswordReset={handlePasswordReset}
+                onSignOut={handleSignOut}
               />
             )}
 
@@ -4866,6 +6135,15 @@ export default function App() {
               <ResourceManagerView
                 isAdmin={isAdmin}
                 getAdminToken={getAdminToken}
+              />
+            )}
+
+            {activeNav === 'monetisation' && (
+              <MonetisationHubView
+                currentUserId={user?.uid}
+                currentUserEmail={user?.email || undefined}
+                universities={universities.map((u) => ({ id: u.id, name: u.name, shortName: u.shortName }))}
+                getAuthToken={async () => (user ? user.getIdToken() : null)}
               />
             )}
 
@@ -5196,6 +6474,8 @@ export default function App() {
               />
             )}
 
+            </Suspense>
+
             {/* Global Public Website Footer */}
             {activeNav !== 'messages' && (
               <footer
@@ -5279,40 +6559,53 @@ export default function App() {
           })}
         </nav>
 
-        <AuthVerifyModal
-          open={verifyModalOpen}
-          onClose={() => setVerifyModalOpen(false)}
-          universities={universities}
-          activeUniversity={activeUniversity}
-          departmentRulesByUniversity={departmentRulesByUniversity}
-          onSelectUniversityId={setWatchedUniversityId}
-          profile={profile}
-          authUid={user?.uid || null}
-          authEmail={user?.email || null}
-          emailVerified={Boolean(user?.emailVerified)}
-          onResendVerificationEmail={
-            user
-              ? async () => {
-                  await sendEmailVerification(user);
-                  notify(`Verification email sent to ${user.email}`);
-                }
-              : undefined
-          }
-          onReloadUser={
-            user
-              ? async () => {
-                  await user.reload();
-                  notify('Account status refreshed.');
-                }
-              : undefined
-          }
-          onSignInGoogle={handleGoogleSignIn}
-          onEmailAuth={handleEmailAuth}
-          onCheckDuplicateIdentity={handleCheckDuplicateIdentity}
-          onSubmitVerification={handleSubmitVerification}
-          onOpenPrivacy={() => navigateTo('privacy')}
-          onOpenSupport={() => navigateTo('support')}
-        />
+        <Suspense fallback={null}>
+          {verifyModalOpen && (
+            <AuthVerifyModal
+              open={verifyModalOpen}
+              onClose={() => {
+                setVerifyModalOpen(false);
+                setAuthModalPreset({});
+              }}
+              universities={universities}
+              activeUniversity={activeUniversity}
+              departmentRulesByUniversity={departmentRulesByUniversity}
+              onSelectUniversityId={setWatchedUniversityId}
+              profile={profile}
+              authUid={user?.uid || null}
+              authEmail={user?.email || null}
+              emailVerified={Boolean(user?.emailVerified)}
+              onResendVerificationEmail={
+                user
+                  ? async () => {
+                      await handleSendVerificationEmail(user);
+                      notify(`Verification email sent to ${user.email}`);
+                    }
+                  : undefined
+              }
+              onReloadUser={
+                user
+                  ? async () => {
+                      await user.reload();
+                      notify('Account status refreshed.');
+                    }
+                  : undefined
+              }
+              onSignInGoogle={handleGoogleSignIn}
+              externalGoogleAuthError={googleAuthExternalError}
+              onClearExternalGoogleAuthError={() => setGoogleAuthExternalError(null)}
+              onEmailAuth={handleEmailAuth}
+              onPasswordReset={handlePasswordReset}
+              onCheckDuplicateIdentity={handleCheckDuplicateIdentity}
+              onSubmitVerification={handleSubmitVerification}
+              onOpenPrivacy={() => navigateTo('privacy')}
+              onOpenSupport={() => navigateTo('support')}
+              initialAuthTab={authModalPreset.tab}
+              initialEmailMode={authModalPreset.emailMode}
+              initialEmail={authModalPreset.email}
+            />
+          )}
+        </Suspense>
 
         <NotificationToastContainer
           toasts={floatingToasts}

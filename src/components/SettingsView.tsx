@@ -6,8 +6,12 @@ import {
   Check,
   Clock,
   Eye,
+  EyeOff,
   Image as ImageIcon,
+  KeyRound,
   Lock,
+  LogOut,
+  MailCheck,
   MessageSquare,
   Moon,
   Radio,
@@ -36,6 +40,7 @@ import {
   type PresencePrivacySettings,
   type PresenceVisibilityScope,
 } from '../lib/presenceUtils';
+import { formatEmailAuthError } from '../lib/persistenceHelpers';
 
 interface SettingsViewProps {
   profile: StudentProfile | null;
@@ -66,6 +71,14 @@ interface SettingsViewProps {
   initialTab?: 'profile' | 'notifications';
   presencePrivacy?: PresencePrivacySettings;
   onUpdatePresencePrivacy?: (patch: Partial<PresencePrivacySettings>) => Promise<void>;
+  authEmail?: string | null;
+  emailVerified?: boolean;
+  authProviders?: string[];
+  onResendVerificationEmail?: () => Promise<void>;
+  onReloadUser?: () => Promise<void>;
+  onLinkEmailPassword?: (password: string, emailOverride?: string) => Promise<void>;
+  onPasswordReset?: (email: string) => Promise<void>;
+  onSignOut?: () => Promise<void>;
 }
 
 export function SettingsView({
@@ -83,10 +96,26 @@ export function SettingsView({
   initialTab = 'profile',
   presencePrivacy,
   onUpdatePresencePrivacy,
+  authEmail = null,
+  emailVerified = false,
+  authProviders = [],
+  onResendVerificationEmail,
+  onReloadUser,
+  onLinkEmailPassword,
+  onPasswordReset,
+  onSignOut,
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<'profile' | 'notifications'>(initialTab);
   const [privacyMsg, setPrivacyMsg] = useState(false);
+  const [linkPassword, setLinkPassword] = useState('');
+  const [linkConfirmPassword, setLinkConfirmPassword] = useState('');
+  const [showLinkPassword, setShowLinkPassword] = useState(false);
+  const [securityBusy, setSecurityBusy] = useState(false);
+  const [securityError, setSecurityError] = useState('');
+  const [securitySuccess, setSecuritySuccess] = useState('');
   const activePrivacy = presencePrivacy || DEFAULT_PRESENCE_PRIVACY;
+  const hasPasswordProvider = authProviders.includes('password');
+  const hasGoogleProvider = authProviders.includes('google.com');
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -228,29 +257,54 @@ export function SettingsView({
 
   const handleTogglePref = async (key: keyof NotificationPreferences) => {
     if (key === 'securityAlerts') return;
+    const prev = prefs;
     const updatedVal = !prefs[key];
     const updated = { ...prefs, [key]: updatedVal };
     setPrefs(updated);
+    setProfileErrorMsg('');
     if (onUpdateNotificationPreferences) {
-      await onUpdateNotificationPreferences(updated);
-      setPrefsSuccessMsg(true);
-      setTimeout(() => setPrefsSuccessMsg(false), 2500);
+      try {
+        await onUpdateNotificationPreferences(updated);
+        setPrefsSuccessMsg(true);
+        setTimeout(() => setPrefsSuccessMsg(false), 2500);
+      } catch (err) {
+        setPrefs(prev);
+        setProfileErrorMsg(
+          err instanceof Error ? err.message : 'Could not save notification preference.'
+        );
+      }
     }
   };
 
   const handlePreviewPrivacy = async (mode: 'full' | 'sender_only' | 'hidden') => {
+    const prev = prefs;
     const updated = { ...prefs, messagePreview: mode };
     setPrefs(updated);
     if (onUpdateNotificationPreferences) {
-      await onUpdateNotificationPreferences(updated);
+      try {
+        await onUpdateNotificationPreferences(updated);
+      } catch (err) {
+        setPrefs(prev);
+        setProfileErrorMsg(
+          err instanceof Error ? err.message : 'Could not save preview privacy setting.'
+        );
+      }
     }
   };
 
   const handleQuietHoursChange = async (start: string, end: string) => {
+    const prev = prefs;
     const updated = { ...prefs, quietHoursStart: start, quietHoursEnd: end };
     setPrefs(updated);
     if (onUpdateNotificationPreferences) {
-      await onUpdateNotificationPreferences(updated);
+      try {
+        await onUpdateNotificationPreferences(updated);
+      } catch (err) {
+        setPrefs(prev);
+        setProfileErrorMsg(
+          err instanceof Error ? err.message : 'Could not save quiet hours.'
+        );
+      }
     }
   };
 
@@ -556,6 +610,212 @@ export function SettingsView({
               </button>
             </div>
           </form>
+
+          {/* Account & Sign-In Security */}
+          <div className="bg-white dark:bg-[#0F1D33] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[#1877F2]" />
+                  Account &amp; Sign-In Security
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Manage your connected login methods, email verification, and password access without losing your profile or history.
+                </p>
+              </div>
+              {onSignOut && (
+                <button
+                  type="button"
+                  onClick={() => void onSignOut()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sign out
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 space-y-1">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Primary Email</p>
+                <p className="font-semibold text-slate-900 dark:text-white truncate">{authEmail || profile.email}</p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      emailVerified
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    }`}
+                  >
+                    <MailCheck className="w-3 h-3" />
+                    {emailVerified ? 'Verified' : 'Unverified'}
+                  </span>
+                  {!emailVerified && onResendVerificationEmail && (
+                    <button
+                      type="button"
+                      disabled={securityBusy}
+                      onClick={async () => {
+                        setSecurityError('');
+                        setSecuritySuccess('');
+                        setSecurityBusy(true);
+                        try {
+                          await onResendVerificationEmail();
+                          setSecuritySuccess('Verification email sent. Check your inbox and spam folder.');
+                        } catch (err) {
+                          setSecurityError(formatEmailAuthError(err).message);
+                        } finally {
+                          setSecurityBusy(false);
+                        }
+                      }}
+                      className="text-[11px] font-semibold text-[#1877F2] hover:underline disabled:opacity-50"
+                    >
+                      Resend link
+                    </button>
+                  )}
+                  {!emailVerified && onReloadUser && (
+                    <button
+                      type="button"
+                      disabled={securityBusy}
+                      onClick={async () => {
+                        setSecurityBusy(true);
+                        try {
+                          await onReloadUser();
+                        } finally {
+                          setSecurityBusy(false);
+                        }
+                      }}
+                      className="text-[11px] text-slate-600 dark:text-slate-300 underline disabled:opacity-50"
+                    >
+                      Refresh
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 space-y-1">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Connected Sign-In Methods</p>
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {hasGoogleProvider && (
+                    <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200 text-[11px] font-semibold">
+                      Google
+                    </span>
+                  )}
+                  {hasPasswordProvider && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 text-[11px] font-semibold">
+                      Email &amp; Password
+                    </span>
+                  )}
+                  {!hasGoogleProvider && !hasPasswordProvider && (
+                    <span className="text-slate-500">Standard session</span>
+                  )}
+                </div>
+                {hasPasswordProvider && onPasswordReset && (authEmail || profile.email) && (
+                  <button
+                    type="button"
+                    disabled={securityBusy}
+                    onClick={async () => {
+                      setSecurityError('');
+                      setSecuritySuccess('');
+                      setSecurityBusy(true);
+                      try {
+                        await onPasswordReset(authEmail || profile.email);
+                        setSecuritySuccess('Password reset email sent. Follow the link to update your password.');
+                      } catch (err) {
+                        setSecurityError(formatEmailAuthError(err).message);
+                      } finally {
+                        setSecurityBusy(false);
+                      }
+                    }}
+                    className="inline-block pt-1 text-[11px] font-semibold text-[#1877F2] hover:underline disabled:opacity-50"
+                  >
+                    Send password reset email
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!hasPasswordProvider && onLinkEmailPassword && (authEmail || profile.email) && (
+              <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/20 border border-blue-200/80 dark:border-blue-900/50 space-y-2.5">
+                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                  Add Email &amp; Password Login to This Account
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Your existing Google account, posts, chats, verification status, and role stay untouched. Adding a password lets you sign in with <strong>{authEmail || profile.email}</strong> even if Google popups are blocked.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="relative">
+                    <input
+                      type={showLinkPassword ? 'text' : 'password'}
+                      minLength={6}
+                      placeholder="New password (min 6 chars)"
+                      value={linkPassword}
+                      onChange={(e) => setLinkPassword(e.target.value)}
+                      className="w-full min-h-[38px] pl-3 pr-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowLinkPassword((v) => !v)}
+                      aria-label={showLinkPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                    >
+                      {showLinkPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <input
+                    type={showLinkPassword ? 'text' : 'password'}
+                    minLength={6}
+                    placeholder="Confirm new password"
+                    value={linkConfirmPassword}
+                    onChange={(e) => setLinkConfirmPassword(e.target.value)}
+                    className="w-full min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={securityBusy}
+                  onClick={async () => {
+                    setSecurityError('');
+                    setSecuritySuccess('');
+                    if (linkPassword.length < 6) {
+                      setSecurityError('Password must be at least 6 characters.');
+                      return;
+                    }
+                    if (linkPassword !== linkConfirmPassword) {
+                      setSecurityError('Passwords do not match.');
+                      return;
+                    }
+                    setSecurityBusy(true);
+                    try {
+                      await onLinkEmailPassword(linkPassword, authEmail || profile.email);
+                      setLinkPassword('');
+                      setLinkConfirmPassword('');
+                      setSecuritySuccess(
+                        'Email & Password login is now linked to your account. You can sign in with either Google or Email & Password.'
+                      );
+                    } catch (err) {
+                      setSecurityError(formatEmailAuthError(err).message);
+                    } finally {
+                      setSecurityBusy(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-lg bg-[#1877F2] hover:bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
+                >
+                  {securityBusy ? 'Linking…' : 'Link Email & Password Login'}
+                </button>
+              </div>
+            )}
+
+            {securitySuccess && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200">
+                {securitySuccess}
+              </div>
+            )}
+            {securityError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                {securityError}
+              </div>
+            )}
+          </div>
 
           {/* Active Status & Presence Privacy */}
           <div className="bg-white dark:bg-[#0F1D33] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">

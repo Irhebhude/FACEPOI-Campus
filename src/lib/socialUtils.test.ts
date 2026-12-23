@@ -108,43 +108,42 @@ test('isStoryActive and filterVisibleStories enforce 24h expiry and campus visib
   );
 });
 
-test('canDeleteMessageForEveryone enforces sender ownership, non-deleted state, and time window', () => {
-  const now = new Date('2026-12-20T12:00:00.000Z').getTime();
+test('canDeleteMessageForEveryone allows original sender at any time and blocks non-senders or already-deleted messages', () => {
   assert.equal(
     canDeleteMessageForEveryone(
       { senderId: 'u1', createdAt: '2026-12-20T11:00:00.000Z', deletedForEveryone: false },
-      'u1',
-      48,
-      now
+      'u1'
     ),
     true
   );
   assert.equal(
     canDeleteMessageForEveryone(
       { senderId: 'u1', createdAt: '2026-12-20T11:00:00.000Z', deletedForEveryone: false },
-      'u2',
-      48,
-      now
+      'u2'
+    ),
+    false
+  );
+  assert.equal(
+    canDeleteMessageForEveryone(
+      { senderId: 'u1', createdAt: '2026-12-20T11:00:00.000Z', deletedForEveryone: false },
+      null
     ),
     false
   );
   assert.equal(
     canDeleteMessageForEveryone(
       { senderId: 'u1', createdAt: '2026-12-20T11:00:00.000Z', deletedForEveryone: true },
-      'u1',
-      48,
-      now
+      'u1'
     ),
     false
   );
+  // Messages older than 48 hours (and even 365+ days old) remain deletable by the original sender
   assert.equal(
     canDeleteMessageForEveryone(
-      { senderId: 'u1', createdAt: '2026-12-17T00:00:00.000Z', deletedForEveryone: false },
-      'u1',
-      48,
-      now
+      { senderId: 'u1', createdAt: '2024-01-01T00:00:00.000Z', deletedForEveryone: false },
+      'u1'
     ),
-    false
+    true
   );
 });
 

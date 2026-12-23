@@ -1,0 +1,13 @@
+name = "facepoi-campus"
+main = "cloudflare/worker.ts"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = ["/", "/__/auth/*", "/__/firebase/*", "/api/*", "/index.html", "/reset-password", "/reset-password/*", "/auth/action", "/auth/action/*"]
+
+[vars]
+FIREBASE_AUTH_UPSTREAM = "gen-lang-client-0845989462.firebaseapp.com"
+# Set API_ORIGIN in Cloudflare dashboard secrets/vars when hosting the Express backend separately:
+# API_ORIGIN = "https://your-backend-origin.example.com"

@@ -85,19 +85,114 @@ export function filterVisibleStories(
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
+export const DELETED_MESSAGE_PLACEHOLDER = 'This message was deleted';
+
 /**
  * Checks whether the current user is eligible to delete a message for everyone.
+ * Original senders can delete their own messages for everyone at any time (no time limit).
  */
 export function canDeleteMessageForEveryone(
-  message: Pick<ChatMessage, 'senderId' | 'createdAt' | 'deletedForEveryone'>,
-  viewerUid: string | null,
-  windowHours = 48,
-  nowMs = Date.now()
+  message: Pick<ChatMessage, 'senderId' | 'deletedForEveryone'> & { createdAt?: string },
+  viewerUid: string | null
 ): boolean {
   if (!viewerUid || message.senderId !== viewerUid || message.deletedForEveryone) return false;
-  const sentMs = new Date(message.createdAt).getTime();
-  if (!Number.isFinite(sentMs)) return true;
-  return nowMs - sentMs <= windowHours * 60 * 60 * 1000;
+  return true;
+}
+
+/**
+ * Produces a redacted copy of a message deleted for everyone so no content,
+ * attachment, reply preview, forward attribution, reaction, or pin metadata leaks.
+ */
+export function redactDeletedMessage(message: ChatMessage, deletedAt?: string, deletedBy?: string): ChatMessage {
+  const {
+    mediaDataUrl: _mdu,
+    mediaUrl: _mu,
+    mediaType: _mt,
+    fileName: _fn,
+    mimeType: _mime,
+    durationSec: _dur,
+    replyTo: _rep,
+    forwardedFrom: _fwd,
+    reactions: _rx,
+    pinnedBy: _pb,
+    editedAt: _ea,
+    ...rest
+  } = message;
+  return {
+    ...rest,
+    body: DELETED_MESSAGE_PLACEHOLDER,
+    isEdited: false,
+    deletedForEveryone: true,
+    ...(deletedAt || message.deletedAt ? { deletedAt: deletedAt || message.deletedAt } : {}),
+    ...(deletedBy || message.deletedBy ? { deletedBy: deletedBy || message.deletedBy } : {}),
+  };
+}
+
+export function isMessageDeletedForUser(
+  message: Pick<ChatMessage, 'id' | 'deletedFor'>,
+  uid: string | null | undefined,
+  tombstones?: Iterable<string>
+): boolean {
+  if (!uid) return false;
+  if ((message.deletedFor || []).includes(uid)) return true;
+  if (tombstones) {
+    if (tombstones instanceof Set) return tombstones.has(message.id);
+    for (const tid of tombstones) {
+      if (tid === message.id) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Merges incoming messages with existing messages while guaranteeing that
+ * per-user tombstones and delete-for-everyone redactions never revert.
+ */
+export function mergeThreadMessagesWithTombstones(
+  existing: ChatMessage[],
+  incoming: ChatMessage[],
+  uid: string | null | undefined,
+  tombstones?: Iterable<string>
+): ChatMessage[] {
+  const tombstoneSet = new Set<string>(tombstones ? Array.from(tombstones) : []);
+  const map = new Map<string, ChatMessage>();
+
+  for (const m of existing || []) {
+    if (isMessageDeletedForUser(m, uid, tombstoneSet)) {
+      tombstoneSet.add(m.id);
+      continue;
+    }
+    map.set(m.id, m.deletedForEveryone ? redactDeletedMessage(m) : m);
+  }
+
+  for (const m of incoming || []) {
+    const prev = map.get(m.id);
+    const mergedDeletedFor = Array.from(
+      new Set([...(prev?.deletedFor || []), ...(m.deletedFor || [])])
+    );
+    if (
+      (uid && mergedDeletedFor.includes(uid)) ||
+      tombstoneSet.has(m.id)
+    ) {
+      tombstoneSet.add(m.id);
+      map.delete(m.id);
+      continue;
+    }
+    const isDelEveryone = Boolean(prev?.deletedForEveryone || m.deletedForEveryone);
+    const combined: ChatMessage = {
+      ...(prev || {}),
+      ...m,
+      deletedFor: mergedDeletedFor,
+      deletedForEveryone: isDelEveryone,
+      deletedAt: m.deletedAt || prev?.deletedAt,
+      deletedBy: m.deletedBy || prev?.deletedBy,
+    };
+    map.set(m.id, isDelEveryone ? redactDeletedMessage(combined) : combined);
+  }
+
+  return Array.from(map.values())
+    .filter((m) => !isMessageDeletedForUser(m, uid, tombstoneSet))
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 }
 
 /**

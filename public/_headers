@@ -1,0 +1,48 @@
+/*
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/index.html
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+  Cache-Control: no-cache
+
+/__/auth/*
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+  Cache-Control: no-store
+
+/__/auth/action
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+  Cache-Control: no-store
+  Referrer-Policy: no-referrer
+  X-Robots-Tag: noindex, nofollow
+
+/reset-password
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+  Cache-Control: no-store
+  Referrer-Policy: no-referrer
+  X-Robots-Tag: noindex, nofollow
+
+/auth/action
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+  Cache-Control: no-store
+  Referrer-Policy: no-referrer
+  X-Robots-Tag: noindex, nofollow
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/facepoi-campus-logo.png
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/facepoi-campus-logo-120.png
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/favicon.svg
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/site.webmanifest
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400
+
+/api/*
+  Cache-Control: no-store

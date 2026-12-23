@@ -1,6 +1,9 @@
-import { useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   CheckCircle2,
+  Copy,
+  Eye,
+  EyeOff,
   FileText,
   GraduationCap,
   Info,
@@ -27,6 +30,15 @@ import {
   validateMatricForDepartment,
 } from '../lib/verificationEngine';
 import { compressImageToDataUrl } from '../lib/mediaUtils';
+import {
+  formatGoogleAuthError,
+  isRunningInIframe,
+  isVerifiedFirstPartyProxyHost,
+  setSessionProxyOverride,
+  type FormattedGoogleAuthError,
+} from '../lib/authUtils';
+import { isProxyAuthActive, readRememberMePreference } from '../lib/firebase';
+import { formatEmailAuthError } from '../lib/persistenceHelpers';
 
 interface AuthVerifyModalProps {
   open: boolean;
@@ -39,8 +51,24 @@ interface AuthVerifyModalProps {
   authUid: string | null;
   authEmail: string | null;
   emailVerified?: boolean;
-  onSignInGoogle: () => Promise<void>;
-  onEmailAuth: (mode: 'signin' | 'signup', email: string, password: string, fullName?: string) => Promise<void>;
+  onSignInGoogle: (preferredMode?: 'popup' | 'redirect') => Promise<void>;
+  externalGoogleAuthError?: FormattedGoogleAuthError | null;
+  onClearExternalGoogleAuthError?: () => void;
+  onEmailAuth: (
+    mode: 'signin' | 'signup',
+    email: string,
+    password: string,
+    fullName?: string,
+    options?: {
+      rememberMe?: boolean;
+      universityId?: string;
+      faculty?: string;
+      department?: string;
+      level?: string;
+      matricNumber?: string;
+    }
+  ) => Promise<void>;
+  onPasswordReset?: (email: string) => Promise<void>;
   onResendVerificationEmail?: () => Promise<void>;
   onReloadUser?: () => Promise<void>;
   onCheckDuplicateIdentity: (identityKey: string) => Promise<boolean>;
@@ -49,6 +77,9 @@ interface AuthVerifyModalProps {
   ) => Promise<{ status?: string; reviewNote?: string } | void>;
   onOpenPrivacy?: () => void;
   onOpenSupport?: () => void;
+  initialAuthTab?: 'google' | 'email';
+  initialEmailMode?: 'signup' | 'signin' | 'forgot';
+  initialEmail?: string;
 }
 
 const LEVELS = ['100L', '200L', '300L', '400L', '500L', '600L', 'Postgraduate', 'Graduated / Alumni', 'Former Student'];
@@ -71,22 +102,46 @@ export function AuthVerifyModal({
   authEmail,
   emailVerified = false,
   onSignInGoogle,
+  externalGoogleAuthError = null,
+  onClearExternalGoogleAuthError,
   onEmailAuth,
+  onPasswordReset,
   onResendVerificationEmail,
   onReloadUser,
   onCheckDuplicateIdentity,
   onSubmitVerification,
   onOpenPrivacy,
   onOpenSupport,
+  initialAuthTab,
+  initialEmailMode,
+  initialEmail,
 }: AuthVerifyModalProps) {
-  const [authTab, setAuthTab] = useState<'google' | 'email'>('google');
-  const [emailMode, setEmailMode] = useState<'signup' | 'signin'>('signup');
-  const [emailInput, setEmailInput] = useState('');
+  const [authTab, setAuthTab] = useState<'google' | 'email'>(initialAuthTab || 'google');
+  const [emailMode, setEmailMode] = useState<'signup' | 'signin' | 'forgot'>(initialEmailMode || 'signup');
+  const [emailInput, setEmailInput] = useState(initialEmail || '');
+
+  useEffect(() => {
+    if (!open) return;
+    if (initialAuthTab) setAuthTab(initialAuthTab);
+    if (initialEmailMode) setEmailMode(initialEmailMode);
+    if (initialEmail) setEmailInput(initialEmail);
+    setAuthError('');
+    setAuthNotice('');
+  }, [open, initialAuthTab, initialEmailMode, initialEmail]);
   const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState<boolean>(() => readRememberMePreference());
   const [fullNameAuth, setFullNameAuth] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+  const [googleErrorDetail, setGoogleErrorDetail] = useState<FormattedGoogleAuthError | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const [resendNotice, setResendNotice] = useState('');
+  const inIframe = isRunningInIframe();
+  const activeGoogleError = googleErrorDetail || externalGoogleAuthError;
 
   const [country, setCountry] = useState(activeUniversity.country);
   const [universityId, setUniversityId] = useState(activeUniversity.id);
@@ -216,13 +271,21 @@ export function AuthVerifyModal({
 
   if (!open) return null;
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (mode: 'popup' | 'redirect' = 'popup') => {
     setAuthError('');
+    setGoogleErrorDetail(null);
+    onClearExternalGoogleAuthError?.();
     setAuthBusy(true);
     try {
-      await onSignInGoogle();
+      await onSignInGoogle(mode);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      const formatted = formatGoogleAuthError(
+        err,
+        typeof window !== 'undefined' ? window.location.hostname : '',
+        inIframe
+      );
+      setGoogleErrorDetail(formatted);
+      setAuthError(formatted.message);
     } finally {
       setAuthBusy(false);
     }
@@ -230,24 +293,79 @@ export function AuthVerifyModal({
 
   const handleEmailSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (authBusy) return;
     setAuthError('');
-    if (!emailInput.trim() || passwordInput.length < 6) {
-      setAuthError('Enter a valid email address and password (min 6 characters).');
+    setAuthNotice('');
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setAuthError('Enter a valid email address.');
       return;
     }
+
+    if (emailMode === 'forgot') {
+      if (!onPasswordReset) {
+        setAuthError('Password reset is unavailable right now.');
+        return;
+      }
+      setAuthBusy(true);
+      try {
+        await onPasswordReset(cleanEmail);
+        setAuthNotice(
+          `If an account exists for ${cleanEmail}, a password reset link has been sent. Check your inbox and spam folder, open the latest link, and set your new password.`
+        );
+      } catch (err) {
+        const formatted = formatEmailAuthError(err);
+        setAuthError(formatted.message);
+      } finally {
+        setAuthBusy(false);
+      }
+      return;
+    }
+
+    if (passwordInput.length < 6) {
+      setAuthError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (emailMode === 'signup') {
+      if (fullNameAuth.trim().length < 2) {
+        setAuthError('Enter your full legal name.');
+        return;
+      }
+      if (confirmPasswordInput && confirmPasswordInput !== passwordInput) {
+        setAuthError('Passwords do not match. Please re-enter them carefully.');
+        return;
+      }
+    }
+
     setAuthBusy(true);
     try {
-      await onEmailAuth(emailMode, emailInput.trim(), passwordInput, fullNameAuth.trim() || undefined);
-      setPasswordInput('');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Email authentication failed.';
-      if (msg.includes('operation-not-allowed')) {
-        setAuthError(
-          'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method → Email/Password). Use Google Sign-In or enable it in the console.'
-        );
-      } else {
-        setAuthError(msg);
+      await onEmailAuth(
+        emailMode,
+        cleanEmail,
+        passwordInput,
+        fullNameAuth.trim() || undefined,
+        {
+          rememberMe,
+          universityId: selectedUniversity.id,
+          faculty: effectiveFaculty || undefined,
+          department: effectiveDepartment || undefined,
+          level,
+          matricNumber: matricNumber.trim() || undefined,
+        }
+      );
+      if (emailMode === 'signup' && fullNameAuth.trim() && !fullName.trim()) {
+        setFullName(fullNameAuth.trim());
       }
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+      if (emailMode === 'signup') {
+        setAuthNotice(
+          'Account created! Verify your email using the link sent to your inbox, then complete your student identity verification below.'
+        );
+      }
+    } catch (err) {
+      const formatted = formatEmailAuthError(err);
+      setAuthError(formatted.message);
     } finally {
       setAuthBusy(false);
     }
@@ -482,12 +600,22 @@ export function AuthVerifyModal({
                   <button
                     type="button"
                     disabled={authBusy}
-                    onClick={handleGoogleSignIn}
+                    onClick={() => void handleGoogleSignIn('popup')}
                     className="w-full min-h-[44px] flex items-center justify-center gap-2.5 px-4 py-2.5 rounded-xl bg-[#07152E] dark:bg-white text-white dark:text-[#07152E] font-semibold text-sm hover:opacity-90 disabled:opacity-60 transition-opacity"
                   >
                     {authBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
                     Continue with Google
                   </button>
+                  {!inIframe && (
+                    <button
+                      type="button"
+                      disabled={authBusy}
+                      onClick={() => void handleGoogleSignIn('redirect')}
+                      className="w-full py-1.5 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline disabled:opacity-50"
+                    >
+                      Popup blocked or on mobile? Sign in with redirect instead
+                    </button>
+                  )}
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center">
                     By continuing, you agree to the{' '}
                     {onOpenPrivacy ? (
@@ -527,69 +655,261 @@ export function AuthVerifyModal({
                 </div>
               ) : (
                 <form onSubmit={handleEmailSubmit} className="space-y-3">
-                  <div className="flex items-center gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <button
                       type="button"
-                      onClick={() => setEmailMode('signup')}
-                      className={`px-2.5 py-1 rounded-md font-medium ${emailMode === 'signup' ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300' : 'text-slate-500'}`}
+                      onClick={() => {
+                        setEmailMode('signup');
+                        setAuthError('');
+                        setAuthNotice('');
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                        emailMode === 'signup'
+                          ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300'
+                          : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
                     >
                       Create account
                     </button>
                     <button
                       type="button"
-                      onClick={() => setEmailMode('signin')}
-                      className={`px-2.5 py-1 rounded-md font-medium ${emailMode === 'signin' ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300' : 'text-slate-500'}`}
+                      onClick={() => {
+                        setEmailMode('signin');
+                        setAuthError('');
+                        setAuthNotice('');
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                        emailMode === 'signin'
+                          ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300'
+                          : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
                     >
                       Sign in
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmailMode('forgot');
+                        setAuthError('');
+                        setAuthNotice('');
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                        emailMode === 'forgot'
+                          ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300'
+                          : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Forgot password?
+                    </button>
                   </div>
+
                   {emailMode === 'signup' && (
                     <input
                       type="text"
-                      placeholder="Full name"
+                      required
+                      placeholder="Full legal name"
+                      autoComplete="name"
                       value={fullNameAuth}
                       onChange={(e) => setFullNameAuth(e.target.value)}
                       className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
                     />
                   )}
+
                   <input
                     type="email"
                     required
                     placeholder="Email address"
+                    autoComplete="email"
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
                     className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
                   />
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    placeholder="Password (min 6 characters)"
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
-                  />
-                  <p className="text-xs text-slate-500 dark:text-slate-400 flex items-start gap-1.5">
-                    <Info className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-                    <span>
-                      Note: Direct Email/Password requires the Email/Password sign-in method to be enabled in Firebase Authentication.
-                    </span>
-                  </p>
+
+                  {emailMode !== 'forgot' && (
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete={emailMode === 'signup' ? 'new-password' : 'current-password'}
+                        placeholder="Password (min 6 characters)"
+                        value={passwordInput}
+                        onChange={(e) => setPasswordInput(e.target.value)}
+                        className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  )}
+
+                  {emailMode === 'signup' && (
+                    <div className="relative">
+                      <input
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        placeholder="Confirm password"
+                        value={confirmPasswordInput}
+                        onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                        className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((v) => !v)}
+                        aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                      >
+                        {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  )}
+
+                  {emailMode !== 'forgot' && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={rememberMe}
+                          onChange={(e) => setRememberMe(e.target.checked)}
+                          className="w-4 h-4 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB]"
+                        />
+                        Keep me signed in
+                      </label>
+                      {emailMode === 'signin' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEmailMode('forgot');
+                            setAuthError('');
+                            setAuthNotice('');
+                          }}
+                          className="text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {emailMode === 'forgot' && (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Enter the email address registered to your account and we will send a secure password reset link via Firebase Authentication.
+                    </p>
+                  )}
+
+                  {authNotice && (
+                    <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-200">
+                      {authNotice}
+                    </div>
+                  )}
+
                   <button
                     type="submit"
                     disabled={authBusy}
-                    className="w-full min-h-[44px] rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold text-sm transition-colors disabled:opacity-60"
+                    className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold text-sm transition-colors disabled:opacity-60"
                   >
-                    {authBusy ? 'Please wait…' : emailMode === 'signup' ? 'Create Account' : 'Sign In'}
+                    {authBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {authBusy
+                      ? 'Please wait…'
+                      : emailMode === 'signup'
+                        ? 'Create Account'
+                        : emailMode === 'forgot'
+                          ? 'Send Password Reset Link'
+                          : 'Sign In'}
                   </button>
+                  {emailMode === 'signup' && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      After creating your account, verify your email and complete your university, faculty, department, and matriculation verification below. Student identity is never auto-verified without official evidence.
+                    </p>
+                  )}
                 </form>
               )}
 
-              {authError && (
-                <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+              {(activeGoogleError && authTab === 'google') ? (
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-800 dark:text-red-200 space-y-2.5"
+                >
+                  <p className="font-semibold">{activeGoogleError.title}</p>
+                  <p className="leading-relaxed text-red-700 dark:text-red-300">{activeGoogleError.message}</p>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {activeGoogleError.domainToAuthorize && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (typeof navigator !== 'undefined' && navigator.clipboard && activeGoogleError.domainToAuthorize) {
+                            void navigator.clipboard.writeText(activeGoogleError.domainToAuthorize);
+                            setCopiedDomain(true);
+                            setTimeout(() => setCopiedDomain(false), 2000);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 text-[11px] font-semibold text-red-700 dark:text-red-200 hover:bg-red-100/60 dark:hover:bg-red-900/40"
+                      >
+                        <Copy className="w-3 h-3" />
+                        {copiedDomain ? 'Copied!' : `Copy domain: ${activeGoogleError.domainToAuthorize}`}
+                      </button>
+                    )}
+                    {activeGoogleError.canTryRedirect && (
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => void handleGoogleSignIn('redirect')}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        Try Redirect Sign-In
+                      </button>
+                    )}
+                    {inIframe && typeof window !== 'undefined' && (
+                      <a
+                        href={window.location.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-semibold"
+                      >
+                        Open in New Tab
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthTab('email');
+                        setAuthError('');
+                        setGoogleErrorDetail(null);
+                        onClearExternalGoogleAuthError?.();
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 text-[11px] font-semibold text-red-700 dark:text-red-200 hover:bg-red-100/60 dark:hover:bg-red-900/40"
+                    >
+                      Use Email &amp; Password
+                    </button>
+                    {typeof window !== 'undefined' && isVerifiedFirstPartyProxyHost(window.location.hostname) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSessionProxyOverride(!isProxyAuthActive);
+                          window.location.reload();
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 text-[11px] font-semibold text-red-700 dark:text-red-200 hover:bg-red-100/60 dark:hover:bg-red-900/40"
+                      >
+                        {isProxyAuthActive ? 'Use Standard Google Popup' : 'Retry via Same-Origin Proxy'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : authError ? (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300"
+                >
                   {authError}
                 </div>
-              )}
+              ) : null}
             </section>
           ) : emailVerified ? (
             <div className="flex items-center gap-2.5 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-200">

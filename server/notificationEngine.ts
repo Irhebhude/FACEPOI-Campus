@@ -465,6 +465,22 @@ export class ServerNotificationEngine extends EventEmitter {
     return count;
   }
 
+  public redactNotificationsForDeletedMessage(messageId: string, threadId?: string): number {
+    if (!messageId) return 0;
+    const prefix = `msg_${messageId}_`;
+    return this.auditAndReconcileNotifications(
+      (n) => {
+        const keyMatches = typeof n.idempotencyKey === 'string' && n.idempotencyKey.startsWith(prefix);
+        const threadMatches = !threadId || (n.targetType === 'thread' && n.targetId === threadId);
+        return keyMatches && threadMatches && n.body !== 'This message was deleted';
+      },
+      (n) => ({
+        ...n,
+        body: 'This message was deleted',
+      })
+    );
+  }
+
   // Device Token Management for FCM & Web Push
   public registerDeviceToken(registration: DeviceTokenRegistration): void {
     const userTokens = this.deviceTokens[registration.userId] || [];

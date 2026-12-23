@@ -21,6 +21,25 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+} from 'firebase/firestore';
+import { db } from '../lib/firebase';
+import {
+  formatSaveErrorMessage,
+  mergeNewerRecords,
+  normalizeTimestampToIso,
+  sanitizeAiTurnsForFirestore,
+  sanitizeDocId,
+} from '../lib/persistenceHelpers';
 import type { StudentProfile, UniversityRecord } from '../lib/types';
 import { readFileAsDataUrl } from '../lib/mediaUtils';
 
@@ -164,6 +183,7 @@ export function FacepoiAiView({
     status: 'operational' | 'degraded' | 'busy' | 'unavailable';
     message: string;
   } | null>(null);
+  const [saveError, setSaveError] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -193,26 +213,68 @@ export function FacepoiAiView({
     [conversations, activeId]
   );
 
-  // Sync saved conversations from server when authenticated
+  // Sync saved conversations authoritatively from Firestore (stale-cache safe) + optional server fallback
   useEffect(() => {
     if (!authUid) return;
     let active = true;
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'aiConversations'),
+        where('ownerId', '==', authUid),
+        limit(25)
+      ),
+      (snap) => {
+        if (!active) return;
+        const remote: AiConversation[] = snap.docs.map((d) => {
+          const data = d.data();
+          const turnsRaw = Array.isArray(data.turns) ? data.turns : [];
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || authUid),
+            title: String(data.title || 'New Conversation').slice(0, 140),
+            mode: (data.mode || 'tutor') as AiMode,
+            updatedAt: normalizeTimestampToIso(data.updatedAt),
+            turns: turnsRaw.map((t: Record<string, unknown>, idx: number) => ({
+              id: String(t.id || `t_${idx}`),
+              role: t.role === 'user' ? 'user' : 'assistant',
+              text: String(t.text || ''),
+              ...(typeof t.imagePreviewUrl === 'string' ? { imagePreviewUrl: t.imagePreviewUrl } : {}),
+              ...(typeof t.attachmentName === 'string' ? { attachmentName: t.attachmentName } : {}),
+              createdAt: normalizeTimestampToIso(t.createdAt),
+              ...(typeof t.error === 'boolean' ? { error: t.error } : {}),
+            })),
+          };
+        });
+        if (remote.length > 0) {
+          setConversations((prev) => mergeNewerRecords(prev, remote, 25));
+        }
+      },
+      () => {
+        fetch(`/api/ai/conversations/${encodeURIComponent(authUid)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (!active || !Array.isArray(d?.conversations) || d.conversations.length === 0) return;
+            setConversations((prev) =>
+              mergeNewerRecords(prev, d.conversations as AiConversation[], 25)
+            );
+          })
+          .catch(() => {});
+      }
+    );
+
     fetch(`/api/ai/conversations/${encodeURIComponent(authUid)}`)
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!active || !Array.isArray(d?.conversations) || d.conversations.length === 0) return;
-        setConversations((prev) => {
-          const map = new Map<string, AiConversation>();
-          for (const c of prev) map.set(c.id, c);
-          for (const sc of d.conversations as AiConversation[]) map.set(sc.id, sc);
-          return Array.from(map.values())
-            .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
-            .slice(0, 25);
-        });
+        setConversations((prev) =>
+          mergeNewerRecords(prev, d.conversations as AiConversation[], 25)
+        );
       })
       .catch(() => {});
+
     return () => {
       active = false;
+      unsub();
     };
   }, [authUid]);
 
@@ -230,15 +292,27 @@ export function FacepoiAiView({
 
   const persistConversationToServer = async (conv: AiConversation) => {
     if (!authUid) return;
+    const safeId = sanitizeDocId(conv.id);
+    const cleanTurns = sanitizeAiTurnsForFirestore(conv.turns);
     try {
-      await fetch('/api/ai/conversations', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...conv, ownerId: authUid }),
+      setSaveError('');
+      await setDoc(doc(db, 'aiConversations', safeId), {
+        ownerId: authUid,
+        title: (conv.title || 'New Conversation').trim().slice(0, 140) || 'New Conversation',
+        mode: String(conv.mode || 'tutor').slice(0, 40),
+        turns: cleanTurns,
+        updatedAt: serverTimestamp(),
       });
-    } catch {
-      // non-blocking
+    } catch (err) {
+      setSaveError(
+        formatSaveErrorMessage(err, 'Could not sync conversation to cloud storage.')
+      );
     }
+    void fetch('/api/ai/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...conv, id: safeId, ownerId: authUid }),
+    }).catch(() => {});
   };
 
   const handleNewChat = (mode: AiMode = 'tutor') => {
@@ -249,11 +323,16 @@ export function FacepoiAiView({
     setPrompt('');
     setAttachedImage(null);
     setAttachedDoc(null);
+    setSaveError('');
   };
 
   const handleDeleteChat = (id: string) => {
+    const safeId = sanitizeDocId(id);
     if (authUid) {
-      fetch(`/api/ai/conversations/${encodeURIComponent(id)}?ownerId=${encodeURIComponent(authUid)}`, {
+      void deleteDoc(doc(db, 'aiConversations', safeId)).catch((err) => {
+        setSaveError(formatSaveErrorMessage(err, 'Could not delete conversation from cloud.'));
+      });
+      void fetch(`/api/ai/conversations/${encodeURIComponent(id)}?ownerId=${encodeURIComponent(authUid)}`, {
         method: 'DELETE',
       }).catch(() => {});
     }
@@ -623,6 +702,24 @@ export function FacepoiAiView({
           </button>
         </div>
       </div>
+
+      {saveError && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 text-xs text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>{saveError}</span>
+          {activeConversation && (
+            <button
+              type="button"
+              onClick={() => void persistConversationToServer(activeConversation)}
+              className="font-semibold underline whitespace-nowrap shrink-0"
+            >
+              Retry save
+            </button>
+          )}
+        </div>
+      )}
 
       {aiStatusNotice && (
         <div
