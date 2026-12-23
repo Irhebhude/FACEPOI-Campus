@@ -8,10 +8,19 @@ import {
   isRunningInIframe,
   isValidAuthDomain,
   isValidFirebaseUpstreamHost,
+  isVerifiedFirstPartyProxyHost,
   normalizeAuthDomainInput,
   resolveFirebaseAuthDomain,
   shouldAutoFallbackToRedirect,
 } from './authUtils.ts';
+
+test('isVerifiedFirstPartyProxyHost recognizes facepoi-campus.pages.dev and AI Studio proxy hosts', () => {
+  assert.equal(isVerifiedFirstPartyProxyHost('facepoi-campus.pages.dev'), true);
+  assert.equal(isVerifiedFirstPartyProxyHost('https://facepoi-campus.pages.dev/'), true);
+  assert.equal(isVerifiedFirstPartyProxyHost('ais-dev-bdfkchxngxaoeulywevqde-240152964872.europe-west1.run.app'), true);
+  assert.equal(isVerifiedFirstPartyProxyHost('random-domain.com'), false);
+  assert.equal(isVerifiedFirstPartyProxyHost(''), false);
+});
 
 test('normalizeAuthDomainInput strips protocol, path, query, hash, and lowercases', () => {
   assert.equal(normalizeAuthDomainInput('https://FacePoiCampus.COM/auth?foo=1#bar'), 'facepoicampus.com');

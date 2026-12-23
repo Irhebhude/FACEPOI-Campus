@@ -34,6 +34,7 @@ export function isValidFirebaseUpstreamHost(host: string): boolean {
  * VITE_FIREBASE_PROXY_AUTH=true (recommended on Cloudflare) or an explicit session toggle.
  */
 export const VERIFIED_FIRST_PARTY_PROXY_HOSTS = new Set<string>([
+  'facepoi-campus.pages.dev',
   'ais-dev-bdfkchxngxaoeulywevqde-240152964872.europe-west1.run.app',
   'ais-pre-bdfkchxngxaoeulywevqde-240152964872.europe-west1.run.app',
   'ais-mob-bdfkchxngxaoeulywevqde-240152964872.europe-west1.run.app',

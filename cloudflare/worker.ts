@@ -109,6 +109,26 @@ async function proxyFirebaseAuth(request: Request, url: URL, env: WorkerEnv): Pr
   let upstreamRes: Response;
   try {
     upstreamRes = await fetch(targetUrl, init);
+    if (url.pathname === '/__/firebase/init.json' && upstreamRes.status === 404) {
+      const parsedHost = url.host ? url.host.split(':')[0] : '';
+      return new Response(
+        JSON.stringify({
+          apiKey: 'AIzaSyCSNGtmpIwWswy-WxNwnjMtCoXa3RD8mTo',
+          authDomain: parsedHost || 'facepoi-campus.pages.dev',
+          projectId: 'gen-lang-client-0845989462',
+          storageBucket: 'gen-lang-client-0845989462.firebasestorage.app',
+          messagingSenderId: '124739074843',
+          appId: '1:124739074843:web:507543e712bb39eba931be',
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        }
+      );
+    }
   } catch (err) {
     return jsonError(
       502,
